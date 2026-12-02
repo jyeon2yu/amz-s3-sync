@@ -96,7 +96,7 @@ Resources:
           # "*" = every source under sources/, otherwise only the listed names
           NAME_RE = "[^/]+" if NAMES == ["*"] else "|".join(map(re.escape, NAMES))
           # Target: every file under sources/{name}/ at any depth.
-          # Group 2 = first folder (or file) name under the source, used by the daily report.
+          # Group 2 = first folder (or file) name under the source.
           TARGET = re.compile(r"^sources/(%s)/([^/]+)(?:/.*[^/])?$" % NAME_RE)
           # <=1GB: single CopyObject / >1GB: parallel 256MB multipart copy (supports >5GB)
           CFG = TransferConfig(multipart_threshold=1 << 30,
@@ -113,8 +113,10 @@ Resources:
                   extra["CopySourceIfMatch"] = '"%s"' % etag.strip('"')
               s3.copy({"Bucket": bucket, "Key": key}, DEST, DEST_PREFIX + key,
                       ExtraArgs=extra, Config=CFG)
-              # One JSON line per copy; the daily report aggregates these
-              print(json.dumps({"status": "copied", "source": m.group(1), "folder": m.group(2),
+              # One JSON line per copy; the daily report aggregates these.
+              # Files directly under sources/{name}/ are grouped as "(root)" (one report row).
+              folder = m.group(2) if "/" in key[m.end(1) + 1:] else "(root)"
+              print(json.dumps({"status": "copied", "source": m.group(1), "folder": folder,
                                 "key": key, "size": size}, ensure_ascii=False))  # keep non-ASCII (Korean) as-is
 
 
@@ -136,7 +138,7 @@ Resources:
                           log.info("skip (newer version exists): %s", key)
                           return
                       if code not in NOT_FOUND:
-                          raise  # after 2 retries, NotifyFunction sends a failure mail
+                          raise  # after 2 retries -> NotifyFunction logs it -> 15-min failure digest mail
               log.info("skip (not target or not found): %s", raw)
 
   SyncLogGroup:
@@ -225,7 +227,7 @@ Resources:
       SourceArn: !GetAtt ObjectCreatedRule.Arn
 
   # =====================================================================
-  # 2) Notify Lambda: (a) failure mail  (b) daily report at 08:00 KST
+  # 2) Notify Lambda: (a) 15-min failure digest mail  (b) daily report at 08:00 KST
   # =====================================================================
   NotifyFunction:
     Type: AWS::Lambda::Function
@@ -247,45 +249,68 @@ Resources:
           TOPIC_ARN: !Ref NotifyTopic
           SYNC_LOG_GROUP: !Ref SyncLogGroup
           NOTIFY_LOG_GROUP: !Ref NotifyLogGroup
+      # Code notes (outside ZipFile to stay under the 4096-byte inline limit):
+      # - failure(): OnFailure destination of SyncFunction. Only logs one JSON line
+      #   (key, error code, message); no mail per file (avoids mail storms).
+      # - digest(): every 15 min, one mail listing failures logged in the previous
+      #   15-min window (ends 2 min before the run for log ingestion lag), max MAX_NG.
+      # - report(): 08:00 KST mail, files per source/folder (max MAX_ROWS rows) and
+      #   failed files (max MAX_NG). publish() also caps the body at 200 KB (SNS: 256 KB).
+      # - Template is ASCII-only; Korean labels are unicode escapes.
       Code:
         ZipFile: |
-          # (a) Failure mail: folder / file / cause
-          # (b) Daily report at 08:00 KST: files per source/folder + failed files
-          # Template is ASCII-only; Korean mail labels are unicode escapes below.
           import json, os, re, time
           from datetime import datetime, timedelta, timezone
           import boto3
 
           sns, logs = boto3.client("sns"), boto3.client("logs")
           E = os.environ
-          FOLDER = "\ud3f4\ub354"  # folder
-          FILE = "\ud30c\uc77c"  # file
-          CAUSE = "\uc6d0\uc778"  # cause
-          OK = "\uc131\uacf5"  # success
-          NG = "\uc2e4\ud328"  # failed
-          UNIT = "\uac1c"  # count unit
+          KST = timezone(timedelta(hours=9))
+          FOLDER, FILE, CAUSE = "\ud3f4\ub354", "\ud30c\uc77c", "\uc6d0\uc778"
+          OK, NG, UNIT, MORE = "\uc131\uacf5", "\uc2e4\ud328", "\uac1c", "\uc678"
+          MAX_ROWS, MAX_NG = 300, 50
 
 
           def handler(event, context):
-              if event.get("action") == "daily_report":
+              a = event.get("action")
+              if a == "daily_report":
                   report()
+              elif a == "failure_digest":
+                  digest(event["time"])
               elif "requestPayload" in event:
                   failure(event)
 
 
           def failure(e):
-              key = e["requestPayload"]["detail"]["object"]["key"]  # EventBridge key is not URL-encoded
+              key = e["requestPayload"]["detail"]["object"]["key"]
               msg = (e.get("responsePayload") or {}).get("errorMessage") or e["requestContext"]["condition"]
-              m = re.search(r"\((\w+)\)", msg)  # e.g. An error occurred (AccessDenied) ...
+              m = re.search(r"\((\w+)\)", msg)
               code = m.group(1) if m else "Timeout" if "timed out" in msg else "Error"
-              folder, name = key.rsplit("/", 1)
-              print(json.dumps({"status": "failed", "key": key, "error": code}, ensure_ascii=False))
-              publish("[S3 Sync] FAILED %s: %s" % (code, key),
-                      "%s: %s/\n%s: %s\n%s: %s" % (FOLDER, folder, FILE, name, CAUSE, msg))
+              print(json.dumps({"status": "failed", "key": key, "error": code, "msg": msg[:500]},
+                               ensure_ascii=False))
+
+
+          def digest(t):
+              end = datetime.fromisoformat(t.replace("Z", "+00:00")).replace(second=0) - timedelta(minutes=2)
+              start = end - timedelta(minutes=15)
+              ng = query(E["NOTIFY_LOG_GROUP"], start, end,
+                         'filter status="failed" | fields key, error, msg | sort @timestamp asc')
+              if not ng:
+                  return
+              lines = []
+              for r in ng[:MAX_NG]:
+                  folder, name = r["key"].rsplit("/", 1)
+                  lines += ["%s: %s/" % (FOLDER, folder), "%s: %s" % (FILE, name),
+                            "%s: %s" % (CAUSE, r.get("msg") or r["error"]), ""]
+              lines += more(ng, MAX_NG)
+              codes = ",".join(sorted({r["error"] for r in ng}))
+              publish("[S3 Sync] FAILED %d (%s) %s~%s KST" % (len(ng), codes,
+                      start.astimezone(KST).strftime("%H:%M"), end.astimezone(KST).strftime("%H:%M")),
+                      "\n".join(lines))
 
 
           def report():
-              end = datetime.now(timezone(timedelta(hours=9)))
+              end = datetime.now(KST)
               start = end - timedelta(days=1)
               ok = query(E["SYNC_LOG_GROUP"], start, end,
                          'filter status="copied" | stats count(*) as files by source, folder')
@@ -295,10 +320,16 @@ Resources:
               total = sum(int(r["files"]) for r in ok)
               lines = ["%s ~ %s KST" % (start.strftime("%m-%d %H:%M"), end.strftime("%m-%d %H:%M")),
                        "%s %d / %s %d" % (OK, total, NG, len(ng)), ""]
-              lines += ["%s/%s: %s%s" % (r["source"], r["folder"], r["files"], UNIT) for r in ok]
-              lines += ["%s %s: %s" % (NG, r["error"], r["key"]) for r in ng]
+              lines += ["%s/%s: %s%s" % (r["source"], r["folder"], r["files"], UNIT) for r in ok[:MAX_ROWS]]
+              lines += more(ok, MAX_ROWS)
+              lines += ["%s %s: %s" % (NG, r["error"], r["key"]) for r in ng[:MAX_NG]]
+              lines += more(ng, MAX_NG)
               publish("[S3 Sync] Daily report %s - OK %d, FAILED %d"
                       % (end.strftime("%Y-%m-%d"), total, len(ng)), "\n".join(lines))
+
+
+          def more(rows, n):
+              return ["... %s %d" % (MORE, len(rows) - n)] if len(rows) > n else []
 
 
           def query(group, start, end, q):
@@ -315,12 +346,11 @@ Resources:
 
 
           def publish(subject, body):
-              # Send UTF-8 subject/body as-is. Subject: one line, under 100 chars
               subject = " ".join(subject.split())[:99]
+              body = body.encode()[:200000].decode(errors="ignore")
               try:
                   sns.publish(TopicArn=E["TOPIC_ARN"], Subject=subject, Message=body)
               except sns.exceptions.InvalidParameterException:
-                  # If SNS rejects the subject, retry with ASCII (body keeps the original)
                   sns.publish(TopicArn=E["TOPIC_ARN"], Message=body,
                               Subject=subject.encode("ascii", "replace").decode())
 
@@ -400,6 +430,98 @@ Resources:
       Action: lambda:InvokeFunction
       Principal: events.amazonaws.com
       SourceArn: !GetAtt DailyReportRule.Arn
+
+  # Every 15 min: one mail summarizing failures of the previous window (no mail if none)
+  FailureDigestRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: notify }
+        - { Key: ManagedBy, Value: cloudformation }
+      ScheduleExpression: cron(0/15 * * * ? *)
+      Targets:
+        - Id: failure-digest
+          Arn: !GetAtt NotifyFunction.Arn
+          InputTransformer:
+            InputPathsMap: { t: $.time }
+            InputTemplate: '{"action": "failure_digest", "time": "<t>"}'
+
+  FailureDigestPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotifyFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt FailureDigestRule.Arn
+
+  # ---- Alarms on the monitoring itself (mail to the same recipients) ----
+  # Daily report / failure digest could not be produced or sent
+  NotifyErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-notify-errors
+      AlarmDescription: Daily report or failure digest failed. Check the notify Lambda logs.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref NotifyFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NotifyTopic]
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: notify }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # Recipient sync failed (e.g. SSM parameter missing or empty)
+  SubscribersErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-subscribers-errors
+      AlarmDescription: Recipient sync failed. Check the SSM parameter and the subscribers Lambda logs.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref SubscribersFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NotifyTopic]
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: notify }
+        - { Key: ManagedBy, Value: cloudformation }
+
+  # A failed copy could not even be handed to NotifyFunction (it would be lost silently)
+  SyncDestinationFailuresAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-sync-destination-failures
+      AlarmDescription: Failed copies could not be delivered to the notify Lambda. Run backfill.sh after fixing.
+      Namespace: AWS/Lambda
+      MetricName: DestinationDeliveryFailures
+      Dimensions: [{ Name: FunctionName, Value: !Ref SyncFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref NotifyTopic]
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: sync }
+        - { Key: ManagedBy, Value: cloudformation }
 
   # =====================================================================
   # 3) Recipients: keep SNS email subscriptions equal to the SSM parameter list.
