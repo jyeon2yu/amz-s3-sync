@@ -5,8 +5,6 @@ Insights and SNS publish are replaced by small fakes.
 """
 import importlib.util
 import os
-import sys
-import types
 from pathlib import Path
 
 import pytest
@@ -68,18 +66,6 @@ def load_lambda(monkeypatch, tmp_path):
         return module
 
     return _load
-
-
-@pytest.fixture
-def fake_cfnresponse(monkeypatch):
-    """cfnresponse is only available inside Lambda for inline code: provide a fake."""
-    sent = []
-    mod = types.ModuleType("cfnresponse")
-    mod.SUCCESS, mod.FAILED = "SUCCESS", "FAILED"
-    mod.send = lambda event, context, status, data, pid, reason=None: sent.append(
-        {"RequestType": event["RequestType"], "status": status, "reason": reason})
-    monkeypatch.setitem(sys.modules, "cfnresponse", mod)
-    return sent
 
 
 class FakeSNS:

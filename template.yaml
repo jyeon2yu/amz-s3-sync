@@ -20,14 +20,6 @@ Parameters:
     Description: "* = every source under sources/ (new sources are picked up automatically). Or limit to names, comma separated (e.g. sales_hybris,sales_kor). Copies every file under sources/{name}/ (any depth)."
     AllowedPattern: "^\\*$|^[^/,*\\s]+(,[^/,*\\s]+)*$"
     ConstraintDescription: "Use * for all sources, or names only, comma separated, no slashes or spaces (e.g. sales_hybris,sales_kor). Not sources/sales_kor/."
-  NotifyEmailParameter:
-    # Name of the SSM parameter holding the recipients. The addresses themselves are
-    # read only by SubscribersFunction, so they never appear in this public repository.
-    Type: String
-    Default: /amzn-s3-prd-to-dev-sync/notify-email
-    Description: "SSM parameter NAME (not the emails). Value: comma separated emails, e.g. a@x.com,b@y.com. Type SecureString (recommended) or String. Create it before deploying."
-    AllowedPattern: "^/[A-Za-z0-9/_.-]+$"
-    ConstraintDescription: "SSM parameter name starting with / (e.g. /amzn-s3-prd-to-dev-sync/notify-email)."
   SyncMaxConcurrency:
     Type: Number
     Default: 20
@@ -56,7 +48,6 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: sync }
-        - { Key: ManagedBy, Value: cloudformation }
       FunctionName: !Ref AWS::StackName
       Runtime: python3.12
       Handler: index.handler
@@ -140,7 +131,6 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: sync }
-        - { Key: ManagedBy, Value: cloudformation }
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}
       RetentionInDays: 14   # keep costs low (report reads the last 24h only)
 
@@ -150,7 +140,6 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: sync }
-        - { Key: ManagedBy, Value: cloudformation }
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -195,7 +184,6 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: sync }
-        - { Key: ManagedBy, Value: cloudformation }
       EventPattern:
         source: [aws.s3]
         detail-type: [Object Created]   # new objects and overwrites
@@ -225,7 +213,6 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
       FunctionName: !Sub ${AWS::StackName}-notify
       Runtime: python3.12
       Handler: index.handler
@@ -342,7 +329,6 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}-notify
       RetentionInDays: 14
 
@@ -352,7 +338,6 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -383,9 +368,8 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
       TopicName: !Sub ${AWS::StackName}-notify
-      # Email subscriptions are managed by SubscribersFunction from the SSM parameter.
+      # Recipients: add/remove email subscriptions in the SNS console (not stored in this repo).
 
   # Daily 08:00 KST (= 23:00 UTC previous day). Korea has no DST.
   DailyReportRule:
@@ -394,7 +378,6 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
       ScheduleExpression: cron(0 23 * * ? *)
       Targets:
         - Id: daily-report
@@ -416,7 +399,6 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
       ScheduleExpression: cron(0/15 * * * ? *)
       Targets:
         - Id: failure-digest
@@ -433,8 +415,7 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt FailureDigestRule.Arn
 
-  # ---- Alarms on the monitoring itself (mail to the same recipients) ----
-  # Daily report / failure digest could not be produced or sent
+  # Alarm: daily report / failure digest could not be produced or sent (mail to the same recipients)
   NotifyErrorsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
@@ -453,198 +434,6 @@ Resources:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
-
-  # Recipient sync failed (e.g. SSM parameter missing or empty)
-  SubscribersErrorsAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub ${AWS::StackName}-subscribers-errors
-      AlarmDescription: Recipient sync failed. Check the SSM parameter and the subscribers Lambda logs.
-      Namespace: AWS/Lambda
-      MetricName: Errors
-      Dimensions: [{ Name: FunctionName, Value: !Ref SubscribersFunction }]
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref NotifyTopic]
-      Tags:
-        - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
-
-  # A failed copy could not even be handed to NotifyFunction (it would be lost silently)
-  SyncDestinationFailuresAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub ${AWS::StackName}-sync-destination-failures
-      AlarmDescription: Failed copies could not be delivered to the notify Lambda. Run backfill.sh after fixing.
-      Namespace: AWS/Lambda
-      MetricName: DestinationDeliveryFailures
-      Dimensions: [{ Name: FunctionName, Value: !Ref SyncFunction }]
-      Statistic: Sum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 1
-      ComparisonOperator: GreaterThanOrEqualToThreshold
-      TreatMissingData: notBreaching
-      AlarmActions: [!Ref NotifyTopic]
-      Tags:
-        - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Component, Value: sync }
-        - { Key: ManagedBy, Value: cloudformation }
-
-  # =====================================================================
-  # 3) Recipients: keep SNS email subscriptions equal to the SSM parameter list.
-  #    Runs on stack create/update and whenever the SSM parameter changes.
-  # =====================================================================
-  SubscribersFunction:
-    Type: AWS::Lambda::Function
-    Properties:
-      Tags:
-        - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
-      FunctionName: !Sub ${AWS::StackName}-subscribers
-      Runtime: python3.12
-      Handler: index.handler
-      Architectures: [arm64]
-      MemorySize: 128
-      Timeout: 60
-      Role: !GetAtt SubscribersRole.Arn
-      Environment:
-        Variables:
-          TOPIC_ARN: !Ref NotifyTopic
-          EMAIL_PARAM: !Ref NotifyEmailParameter
-      Code:
-        ZipFile: |
-          # Sync SNS email subscriptions with the comma separated list in SSM.
-          # Added emails get a confirmation mail; removed (confirmed) ones are unsubscribed.
-          import os
-          import boto3
-          import cfnresponse  # available for inline (ZipFile) Python code
-
-          sns, ssm = boto3.client("sns"), boto3.client("ssm")
-          E = os.environ
-
-
-          def mask(e):  # do not write full addresses to logs
-              user, _, domain = e.partition("@")
-              return user[:2] + "***@" + domain
-
-
-          def sync():
-              value = ssm.get_parameter(Name=E["EMAIL_PARAM"], WithDecryption=True)["Parameter"]["Value"]
-              want = {e.strip().lower() for e in value.split(",") if e.strip()}
-              if not want:
-                  raise ValueError("SSM parameter %s has no email address" % E["EMAIL_PARAM"])
-              have = {}
-              for page in sns.get_paginator("list_subscriptions_by_topic").paginate(TopicArn=E["TOPIC_ARN"]):
-                  for s in page["Subscriptions"]:
-                      if s["Protocol"] == "email":
-                          have[s["Endpoint"].lower()] = s["SubscriptionArn"]
-              for e in sorted(want - set(have)):
-                  sns.subscribe(TopicArn=E["TOPIC_ARN"], Protocol="email", Endpoint=e)
-                  print("subscribed (confirmation mail sent):", mask(e))
-              for e in sorted(set(have) - want):
-                  if have[e].startswith("arn:"):  # pending ones cannot be removed; they expire
-                      sns.unsubscribe(SubscriptionArn=have[e])
-                      print("unsubscribed:", mask(e))
-              print("recipients: %d" % len(want))
-
-
-          def handler(event, context):
-              if "RequestType" not in event:  # SSM change event or manual test
-                  return sync()
-              # CloudFormation custom resource (stack create/update/delete)
-              try:
-                  if event["RequestType"] != "Delete":
-                      sync()
-                  cfnresponse.send(event, context, cfnresponse.SUCCESS, {}, "subscribers")
-              except Exception as e:
-                  print("ERROR:", e)
-                  cfnresponse.send(event, context, cfnresponse.FAILED, {}, "subscribers", reason=str(e)[:200])
-
-  SubscribersLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      Tags:
-        - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
-      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-subscribers
-      RetentionInDays: 14
-
-  SubscribersRole:
-    Type: AWS::IAM::Role
-    Properties:
-      Tags:
-        - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal: { Service: lambda.amazonaws.com }
-            Action: sts:AssumeRole
-      Policies:
-        - PolicyName: subscribers
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Effect: Allow
-                Action: ssm:GetParameter
-                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${NotifyEmailParameter}
-              - Effect: Allow   # SecureString with the default aws/ssm key
-                Action: kms:Decrypt
-                Resource: "*"
-                Condition:
-                  StringEquals: { "kms:ViaService": !Sub "ssm.${AWS::Region}.amazonaws.com" }
-              - Effect: Allow
-                Action: [sns:ListSubscriptionsByTopic, sns:Subscribe, sns:Unsubscribe]
-                Resource: [!Ref NotifyTopic, !Sub "${NotifyTopic}:*"]
-              - Effect: Allow
-                Action: [logs:CreateLogStream, logs:PutLogEvents]
-                Resource: !GetAtt SubscribersLogGroup.Arn
-
-  # Sync on every stack create/update (EmailParam/Topic in properties -> re-run when they change)
-  SubscribersSync:
-    Type: Custom::SubscribersSync
-    DependsOn: SubscribersLogGroup
-    Properties:
-      ServiceToken: !GetAtt SubscribersFunction.Arn
-      EmailParam: !Ref NotifyEmailParameter
-      Topic: !Ref NotifyTopic
-
-  # Sync whenever the SSM parameter is created or updated
-  EmailParamChangedRule:
-    Type: AWS::Events::Rule
-    Properties:
-      Tags:
-        - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Component, Value: notify }
-        - { Key: ManagedBy, Value: cloudformation }
-      EventPattern:
-        source: [aws.ssm]
-        detail-type: [Parameter Store Change]
-        detail:
-          name: [!Ref NotifyEmailParameter]
-          operation: [Create, Update]
-      Targets:
-        - Id: subscribers
-          Arn: !GetAtt SubscribersFunction.Arn
-
-  EmailParamChangedPermission:
-    Type: AWS::Lambda::Permission
-    Properties:
-      FunctionName: !Ref SubscribersFunction
-      Action: lambda:InvokeFunction
-      Principal: events.amazonaws.com
-      SourceArn: !GetAtt EmailParamChangedRule.Arn
 
   # One console view of every resource in this project (Resource Groups, free)
   ProjectResourceGroup:
@@ -661,7 +450,6 @@ Resources:
               Values: [!Ref AWS::StackName]
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: ManagedBy, Value: cloudformation }
 
 Outputs:
   SyncFunctionName:

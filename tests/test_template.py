@@ -7,7 +7,7 @@ import yaml
 
 from conftest import ROOT, TEMPLATE
 
-FUNCTIONS = ["SyncFunction", "NotifyFunction", "SubscribersFunction"]
+FUNCTIONS = ["SyncFunction", "NotifyFunction"]
 
 
 @pytest.mark.parametrize("fn", FUNCTIONS)
@@ -52,9 +52,26 @@ def test_sync_role_least_privilege(template):
         "Fn::Sub": "arn:aws:s3:::${DestBucket}/${DestPrefix}sources/*"}
 
 
-def test_sync_concurrency_is_limited_by_default(template):
+def test_sync_concurrency_can_be_limited(template):
     assert template["Parameters"]["SyncMaxConcurrency"]["Default"] > 0
     assert "ReservedConcurrentExecutions" in template["Resources"]["SyncFunction"]["Properties"]
+
+
+EXPECTED_RESOURCES = {
+    "SyncFunction", "SyncLogGroup", "SyncRole", "SyncInvokeConfig", "ObjectCreatedRule", "SyncInvokePermission",
+    "NotifyFunction", "NotifyLogGroup", "NotifyRole", "NotifyTopic", "DailyReportRule", "DailyReportPermission",
+    "FailureDigestRule", "FailureDigestPermission", "NotifyErrorsAlarm", "ProjectResourceGroup",
+}
+
+
+def test_only_the_needed_resources(template):
+    """Guard against resources creeping back in; update this list on purpose."""
+    assert set(template["Resources"]) == EXPECTED_RESOURCES
+
+
+def test_topic_has_no_subscriptions_in_template(template):
+    """Recipients live in the SNS console, never in this public repository."""
+    assert "Subscription" not in template["Resources"]["NotifyTopic"]["Properties"]
 
 
 def test_deployment_file_matches_template(template):

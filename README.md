@@ -17,7 +17,7 @@ S3 (amzn-s3-prd-source) ──Object Created──▶ EventBridge ──▶ Sync
 | 과거 파일 덮어쓰기 | 대상에도 같은 경로로 덮어씀. 이벤트의 ETag와 일치할 때만 복사해 구버전이 최신을 덮는 문제 방지 |
 | 15GB 이상 / 다수 파일 | S3 서버 사이드 복사, 1GB 초과 파일은 multipart copy. 파일마다 Lambda가 병렬 실행 |
 | 실패 알림 | 15분마다 그 사이 실패가 있으면 메일 1통: `총 N건 중 M건 실패` + 전송 시간 + 에러 유형별 건수 (파일명 없음). 실패가 없으면 메일 없음 |
-| 감시 알람 | 알림 Lambda 오류, 받는 사람 동기화 오류, 실패 이벤트 전달 실패 시 CloudWatch 알람 메일 |
+| 감시 알람 | 일일 리포트/실패 요약을 만들거나 보내지 못하면 CloudWatch 알람 메일 |
 | 일일 리포트 | 매일 08:00 KST, 지난 24시간 `총 N건 중 X건 성공 / M건 실패` + 기간 + 에러 유형별 건수 |
 | 과거 데이터 | `backfill.sh` 로 2023-10-01 ~ 오늘 일괄 복사 (날짜 이름 폴더만 기간 필터, 그 외 폴더는 전부) |
 | 비용 | 상시 서버·DB 없음. 리포트는 CloudWatch 로그를 집계(Logs Insights), 메일은 SNS |
@@ -29,21 +29,7 @@ S3 콘솔 → `amzn-s3-prd-source` → 속성(Properties) → 이벤트 알림(E
 
 > CLI의 `put-bucket-notification-configuration`은 기존 알림 설정을 통째로 덮어쓰므로 콘솔에서 켜는 것을 권장합니다.
 
-### 2. 메일 받을 사람을 Parameter Store에 등록 (최초 1회)
-이메일 주소는 public 저장소에 두지 않고 AWS 계정의 SSM Parameter Store에만 저장합니다. 템플릿과 `deployment/dev.yaml`에는 파라미터 이름만 있습니다.
-
-Systems Manager 콘솔 → **Parameter Store** → 파라미터 생성
-- 이름: `/amzn-s3-prd-to-dev-sync/notify-email`
-- 유형: **SecureString** (권장, 암호화 저장) 또는 String
-- 값: 받을 사람 이메일을 **콤마로 구분** (예: `a@company.com,b@company.com`)
-
-또는 CloudShell에서:
-```bash
-aws ssm put-parameter --name /amzn-s3-prd-to-dev-sync/notify-email --type SecureString \
-  --value "a@company.com,b@company.com"
-```
-
-### 3. 스택 배포 (둘 중 하나)
+### 2. 스택 배포 (둘 중 하나)
 
 **A. GitHub 연동 (Git sync, 권장)** — `main` 브랜치에 push하면 자동 배포
 CloudFormation → 스택 생성 → **Git에서 동기화** 에서 다음 값을 입력합니다.
@@ -69,22 +55,21 @@ aws cloudformation deploy \
 ```
 콘솔을 쓰려면 CloudFormation → 스택 생성 → `template.yaml` 업로드 → 파라미터 확인.
 
-### 3-1. 메일 구독 확인
-스택 배포 직후 등록된 모든 주소로 "AWS Notification - Subscription Confirmation" 메일이 옵니다. 각자 **Confirm subscription** 을 눌러야 메일을 받습니다.
+### 3. 메일 받을 사람 등록 (SNS 콘솔)
+받는 사람은 코드나 저장소가 아니라 **SNS 콘솔**에서 관리합니다 (이메일이 public 저장소에 남지 않음).
 
-### 받는 사람 추가/삭제
-Parameter Store의 `/amzn-s3-prd-to-dev-sync/notify-email` 값만 수정하면 됩니다 (스택 업데이트 불필요).
+**추가**: SNS 콘솔 → 주제(Topics) → `amzn-s3-prd-to-dev-sync-notify` → **구독 생성** → 프로토콜 `이메일`, 엔드포인트에 이메일 주소 → 생성.
+받는 사람에게 "AWS Notification - Subscription Confirmation" 메일이 가며, **Confirm subscription** 을 눌러야 메일을 받습니다. 여러 명이면 사람마다 구독을 하나씩 만듭니다.
+
+**삭제**: 같은 주제의 구독 목록에서 해당 이메일 선택 → 삭제.
+
+또는 CloudShell에서 추가:
 ```bash
-aws ssm put-parameter --name /amzn-s3-prd-to-dev-sync/notify-email --type SecureString --overwrite \
-  --value "a@company.com,b@company.com,c@company.com"
+TOPIC=$(aws sns list-topics --query "Topics[?ends_with(TopicArn, ':amzn-s3-prd-to-dev-sync-notify')].TopicArn" --output text)
+aws sns subscribe --topic-arn "$TOPIC" --protocol email --notification-endpoint "<이메일 주소>"
 ```
-- 값이 바뀌면 1분 안에 `amzn-s3-prd-to-dev-sync-subscribers` Lambda가 SNS 구독을 맞춥니다. 추가된 사람에게는 확인 메일이 가고, 빠진 사람은 구독이 해지됩니다.
-- 아직 Confirm하지 않은 주소는 AWS 제약으로 해지할 수 없으며, 확인하지 않으면 며칠 뒤 자동으로 사라집니다.
-- SNS 콘솔에서 직접 추가한 이메일 구독도 목록에 없으면 다음 동기화 때 해지됩니다. 받는 사람은 Parameter Store에서만 관리하세요.
-- 수동으로 다시 맞추려면 Lambda 콘솔 → `amzn-s3-prd-to-dev-sync-subscribers` → 테스트 이벤트 `{}` 실행.
-- 로그에는 이메일이 `ab***@company.com` 형태로 가려져 기록됩니다.
 
-### 4. 과거 데이터 일괄 복사 (2023-10-01 ~ 오늘)
+### 4. 과거 데이터 일괄 복사### 4. 과거 데이터 일괄 복사 (2023-10-01 ~ 오늘)
 ```bash
 ./scripts/backfill.sh                                  # sources/ 아래 모든 소스, 20231001 ~ 오늘(KST)
 ./scripts/backfill.sh sales_kor                        # 특정 소스만
@@ -138,8 +123,6 @@ START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_hybris   # 기
 | 알람 | 의미 | 조치 |
 |---|---|---|
 | `<스택>-notify-errors` | 일일 리포트 또는 실패 요약을 만들거나 보내지 못함 | `/aws/lambda/<스택>-notify` 로그 확인 |
-| `<스택>-subscribers-errors` | 받는 사람 동기화 실패 (SSM 파라미터 없음/비어 있음 등) | Parameter Store 값과 `/aws/lambda/<스택>-subscribers` 로그 확인 |
-| `<스택>-sync-destination-failures` | 복사 실패를 알림 Lambda로 넘기지 못함 (실패 내역이 누락될 수 있음) | 원인 해결 후 `backfill.sh` 실행 |
 - SNS 제약으로 메일 제목은 영문, 본문은 한글입니다.
 
 ## 소스 추가/삭제
@@ -192,7 +175,6 @@ START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_hybris   # 기
 |---|---|---|
 | `Project` | 스택 이름 (`amzn-s3-prd-to-dev-sync`) | 프로젝트 전체 비용 |
 | `Component` | `sync` (복사) / `notify` (알림·리포트) | 기능별 비용 |
-| `ManagedBy` | `cloudformation` | 콘솔에서 직접 수정 금지 표시 |
 
 **비용 확인**
 1. (최초 1회) Billing 콘솔 → **Cost allocation tags(비용 할당 태그)** → `Project`, `Component` 선택 → **Activate(활성화)**.
@@ -231,7 +213,7 @@ s3://amzn-s3-prd-source/sources/sales_kor/test_<yymmdd>/data/test_<HHMMSS>.csv
 - `deployment/dev.yaml`(Git sync)에는 포함되지 않으므로 push해도 자동 배포되지 않습니다.
 
 ## 테스트
-AWS에 접속하지 않는 테스트입니다 (S3/SNS/SSM은 moto로 흉내, Logs Insights와 메일 발송은 가짜 객체). `template.yaml`의 인라인 Lambda 코드를 그대로 꺼내 실행합니다.
+AWS에 접속하지 않는 테스트입니다 (S3는 moto로 흉내, Logs Insights와 메일 발송은 가짜 객체). `template.yaml`의 인라인 Lambda 코드를 그대로 꺼내 실행합니다.
 
 ```bash
 pip install -r requirements-dev.txt
@@ -243,8 +225,7 @@ pytest
 |---|---|
 | `tests/test_sync.py` | 복사 대상 경로, `+`·`%`·공백·한글 키, 지워진 파일(404) 건너뛰기, 권한 오류(403) 재시도, 덮어쓰기 경쟁, 대용량 multipart, 원본 태그 미조회, `(root)` 묶음 |
 | `tests/test_notify.py` | 실패 시 로그만 기록, 15분 요약·일일 리포트 메일 형식(글자 단위), 메일 크기 제한, 제목 ASCII 대체 |
-| `tests/test_subscribers.py` | 받는 사람 추가·삭제, 대소문자, 확인 대기 구독, 빈 목록 오류, 스택 생성/삭제, 로그 마스킹 |
-| `tests/test_template.py` | 인라인 코드 4096바이트 한도, 템플릿 ASCII 전용, 파라미터 검증, 최소 권한, 배포 파일 일치, 정책·배포 파일에 계정 ID·키·이메일 없음 |
+| `tests/test_template.py` | 리소스 목록 고정(불필요한 리소스 추가 방지), 인라인 코드 4096바이트 한도, 템플릿 ASCII 전용, 파라미터 검증, 최소 권한, 배포 파일 일치, 정책·배포 파일에 계정 ID·키·이메일 없음 |
 | `tests/test_scripts.py` | backfill 날짜 필터, 수명 주기·버킷 정책 스크립트의 안전장치 (가짜 `aws` 명령) |
 
 GitHub Actions(`.github/workflows/test.yml`)가 `main` push와 PR마다 위 검사를 실행합니다. 워크플로는 읽기 권한만 갖고 AWS 인증 정보를 쓰지 않으며, 사용하는 Action은 커밋 SHA로 고정되어 있습니다.
@@ -269,9 +250,9 @@ GitHub Actions(`.github/workflows/test.yml`)가 `main` push와 PR마다 위 검�
 ## 보안
 - 이 저장소는 **public** 입니다. 비밀번호, Access Key, 토큰, 실제 이메일 주소, AWS 계정 ID를 커밋하지 마세요.
 - AWS 인증은 Access Key를 파일에 저장하지 말고 **AWS CloudShell** 또는 **IAM Identity Center(SSO)** 로그인을 사용하세요.
-- 메일 받을 사람은 SSM Parameter Store(`/amzn-s3-prd-to-dev-sync/notify-email`, SecureString 권장)에만 저장하고, 템플릿과 `deployment/dev.yaml`에는 파라미터 이름만 둡니다. 파라미터 파일(`parameters*.json`)과 `.env`, 키 파일은 `.gitignore`로 커밋이 차단되어 있습니다.
+- 메일 받을 사람은 SNS 콘솔의 이메일 구독으로만 관리하며, 템플릿과 `deployment/dev.yaml`에는 이메일이 없습니다. 파라미터 파일(`parameters*.json`)과 `.env`, 키 파일은 `.gitignore`로 커밋이 차단되어 있습니다.
 - 템플릿의 IAM 권한은 최소 권한입니다: 소스는 `sources/*` 읽기(`s3:GetObject`)와 목록 조회(`s3:ListBucket`, 404 판별용), 대상은 `<DestPrefix>sources/*` 쓰기(`s3:PutObject`)만 허용합니다.
 - `SourceBucket`과 `DestBucket`을 같게 지정하면 무한 복사가 되므로 배포 단계에서 거부됩니다.
-- 복사 Lambda의 동시 실행은 `SyncMaxConcurrency`(기본 20)로 제한됩니다. 같은 계정의 다른 Lambda가 대량 업로드 때문에 실행되지 못하는 것을 막기 위해서입니다. 초과분은 버려지지 않고 최대 6시간 대기 후 처리됩니다. 계정의 동시 실행 한도가 작으면(예: 10) 배포가 실패하므로 값을 낮추거나 한도 상향을 요청하세요.
+- 복사 Lambda의 동시 실행 상한은 `SyncMaxConcurrency`로 정합니다 (같은 계정의 다른 Lambda가 대량 업로드 때문에 실행되지 못하는 것을 방지, 초과분은 최대 6시간 대기 후 처리). **`deployment/dev.yaml`은 현재 `0`(제한 없음)** 입니다. 계정 한도를 `aws lambda get-account-settings --query AccountLimit.ConcurrentExecutions`로 확인해 1000이면 `20`으로 바꿔 push하세요. 한도가 10인 계정에서 20을 예약하면 배포가 실패합니다.
 - GitHub 저장소 설정 → *Code security* 에서 **Secret scanning** 과 **Push protection** 이 켜져 있는지 확인하세요. 키가 포함된 커밋의 push를 GitHub이 차단합니다.
 - Git sync를 쓰면 `main`에 push하는 사람이 곧 AWS에 배포하는 사람입니다. GitHub 저장소 Settings → Branches에서 `main` 브랜치 보호 규칙(직접 push 제한, PR 리뷰 필수)을 설정하세요.

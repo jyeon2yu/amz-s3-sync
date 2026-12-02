@@ -1,14 +1,14 @@
 # CloudFormation Git sync deployment file.
 # PUBLIC REPOSITORY: never put secrets, email addresses or account IDs here.
-# The alert email is stored in SSM Parameter Store; only its name is referenced.
+# Mail recipients are managed as email subscriptions in the SNS console.
 template-file-path: ./template.yaml
 parameters:
   SourceBucket: amzn-s3-prd-source
   DestBucket: amzn-s3-dev-source
   DestPrefix: ""
   SourceNames: "*"
-  NotifyEmailParameter: /amzn-s3-prd-to-dev-sync/notify-email
-  SyncMaxConcurrency: 20
+  # 0 = no reserved concurrency. Set to 20 once the account's Lambda concurrency
+  # limit is confirmed to be 1000 (with a limit of 10, reserving 20 fails the deploy).
+  SyncMaxConcurrency: 0
 tags:
   Project: amzn-s3-prd-to-dev-sync
-  ManagedBy: cloudformation
