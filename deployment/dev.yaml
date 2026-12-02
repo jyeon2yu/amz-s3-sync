@@ -8,6 +8,7 @@ parameters:
   DestPrefix: ""
   SourceNames: "*"
   NotifyEmailParameter: /amzn-s3-prd-to-dev-sync/notify-email
+  SyncMaxConcurrency: 20
   Environment: dev
 tags:
   Project: amzn-s3-prd-to-dev-sync

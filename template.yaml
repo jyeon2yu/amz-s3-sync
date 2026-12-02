@@ -28,12 +28,28 @@ Parameters:
     Description: "SSM parameter NAME (not the emails). Value: comma separated emails, e.g. a@x.com,b@y.com. Type SecureString (recommended) or String. Create it before deploying."
     AllowedPattern: "^/[A-Za-z0-9/_.-]+$"
     ConstraintDescription: "SSM parameter name starting with / (e.g. /amzn-s3-prd-to-dev-sync/notify-email)."
+  SyncMaxConcurrency:
+    Type: Number
+    Default: 20
+    MinValue: 0
+    MaxValue: 1000
+    Description: "Max concurrent copy Lambdas (reserved concurrency). Protects other Lambdas in this account from a burst. 0 = no limit (not recommended)."
   Environment:
     Type: String
     Default: dev
     Description: Environment tag value for cost allocation (e.g. dev, prd)
     AllowedPattern: "^[a-z0-9-]{1,32}$"
     ConstraintDescription: Lowercase letters, digits and - only (max 32).
+
+Rules:
+  # Same bucket would make every copy trigger another copy (infinite loop)
+  DifferentBuckets:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref SourceBucket, !Ref DestBucket]]
+        AssertDescription: SourceBucket and DestBucket must be different buckets.
+
+Conditions:
+  LimitSyncConcurrency: !Not [!Equals [!Ref SyncMaxConcurrency, 0]]
 
 Resources:
   # =====================================================================
@@ -54,6 +70,8 @@ Resources:
       Architectures: [arm64]   # ~20% cheaper than x86
       MemorySize: 256          # server-side copy needs little memory
       Timeout: 900             # max, for large multipart copies
+      # Cap concurrency: excess events wait in the async queue (up to 6h), they are not lost
+      ReservedConcurrentExecutions: !If [LimitSyncConcurrency, !Ref SyncMaxConcurrency, !Ref AWS::NoValue]
       Role: !GetAtt SyncRole.Arn
       Environment:
         Variables:
@@ -104,8 +122,9 @@ Resources:
               d = event["detail"]
               bucket, raw = d["bucket"]["name"], d["object"]["key"]
               etag, size = d["object"].get("etag"), d["object"].get("size", 0)
-              # Key may be URL-encoded: try decoded key first, then the raw key
-              for key in dict.fromkeys([unquote_plus(raw), raw]):
+              # EventBridge sends the key as-is (not URL-encoded): use it first, and fall back
+              # to the decoded form only if the raw key does not exist (404 needs s3:ListBucket)
+              for key in dict.fromkeys([raw, unquote_plus(raw)]):
                   m = TARGET.match(key)
                   if not m:
                       continue
@@ -153,9 +172,12 @@ Resources:
               - Effect: Allow
                 Action: s3:GetObject
                 Resource: !Sub arn:aws:s3:::${SourceBucket}/sources/*
-              - Effect: Allow
+              - Effect: Allow   # lets S3 answer 404 (not 403) for deleted/missing keys -> skipped, no false alarm
+                Action: s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${SourceBucket}
+              - Effect: Allow   # only the synced path, not the whole destination bucket
                 Action: [s3:PutObject, s3:AbortMultipartUpload]
-                Resource: !Sub arn:aws:s3:::${DestBucket}/${DestPrefix}*
+                Resource: !Sub arn:aws:s3:::${DestBucket}/${DestPrefix}sources/*
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !GetAtt SyncLogGroup.Arn
@@ -232,7 +254,6 @@ Resources:
           # Template is ASCII-only; Korean mail labels are unicode escapes below.
           import json, os, re, time
           from datetime import datetime, timedelta, timezone
-          from urllib.parse import unquote_plus
           import boto3
 
           sns, logs = boto3.client("sns"), boto3.client("logs")
@@ -253,7 +274,7 @@ Resources:
 
 
           def failure(e):
-              key = unquote_plus(e["requestPayload"]["detail"]["object"]["key"])
+              key = e["requestPayload"]["detail"]["object"]["key"]  # EventBridge key is not URL-encoded
               msg = (e.get("responsePayload") or {}).get("errorMessage") or e["requestContext"]["condition"]
               m = re.search(r"\((\w+)\)", msg)  # e.g. An error occurred (AccessDenied) ...
               code = m.group(1) if m else "Timeout" if "timed out" in msg else "Error"

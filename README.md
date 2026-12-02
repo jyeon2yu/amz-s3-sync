@@ -135,6 +135,7 @@ sales_kor/261201: 12개
 |---|---|---|
 | prd (`amzn-s3-prd-source`) | `DenyInsecureTransport` | HTTP(비암호화) 접근 차단 |
 | | `AllowSyncLambdaReadSources` | SyncRole에 `sources/*` 읽기(`s3:GetObject`)만 허용 |
+| | `AllowSyncLambdaListBucket` | SyncRole에 목록 조회(`s3:ListBucket`) 허용. 지워진 파일에 S3가 403 대신 404를 돌려주도록 하여, 임시 파일 등이 실패 알림 없이 건너뛰어지게 함 |
 | dev (`amzn-s3-dev-source`) | `DenyInsecureTransport` | HTTP(비암호화) 접근 차단 |
 | | `AllowSyncLambdaWriteSources` | SyncRole에 `<DestPrefix>sources/*` 쓰기(`s3:PutObject`, `s3:AbortMultipartUpload`)만 허용 |
 
@@ -228,6 +229,8 @@ s3://amzn-s3-prd-source/sources/sales_kor/test_<yymmdd>/data/test_<HHMMSS>.csv
 - 이 저장소는 **public** 입니다. 비밀번호, Access Key, 토큰, 실제 이메일 주소, AWS 계정 ID를 커밋하지 마세요.
 - AWS 인증은 Access Key를 파일에 저장하지 말고 **AWS CloudShell** 또는 **IAM Identity Center(SSO)** 로그인을 사용하세요.
 - 메일 받을 사람은 SSM Parameter Store(`/amzn-s3-prd-to-dev-sync/notify-email`, SecureString 권장)에만 저장하고, 템플릿과 `deployment/dev.yaml`에는 파라미터 이름만 둡니다. 파라미터 파일(`parameters*.json`)과 `.env`, 키 파일은 `.gitignore`로 커밋이 차단되어 있습니다.
-- 템플릿의 IAM 권한은 최소 권한입니다: 소스는 `sources/*` 읽기(`s3:GetObject`)만, 대상은 쓰기(`s3:PutObject`)만 허용합니다.
+- 템플릿의 IAM 권한은 최소 권한입니다: 소스는 `sources/*` 읽기(`s3:GetObject`)와 목록 조회(`s3:ListBucket`, 404 판별용), 대상은 `<DestPrefix>sources/*` 쓰기(`s3:PutObject`)만 허용합니다.
+- `SourceBucket`과 `DestBucket`을 같게 지정하면 무한 복사가 되므로 배포 단계에서 거부됩니다.
+- 복사 Lambda의 동시 실행은 `SyncMaxConcurrency`(기본 20)로 제한됩니다. 같은 계정의 다른 Lambda가 대량 업로드 때문에 실행되지 못하는 것을 막기 위해서입니다. 초과분은 버려지지 않고 최대 6시간 대기 후 처리됩니다. 계정의 동시 실행 한도가 작으면(예: 10) 배포가 실패하므로 값을 낮추거나 한도 상향을 요청하세요.
 - GitHub 저장소 설정 → *Code security* 에서 **Secret scanning** 과 **Push protection** 이 켜져 있는지 확인하세요. 키가 포함된 커밋의 push를 GitHub이 차단합니다.
 - Git sync를 쓰면 `main`에 push하는 사람이 곧 AWS에 배포하는 사람입니다. GitHub 저장소 Settings → Branches에서 `main` 브랜치 보호 규칙(직접 push 제한, PR 리뷰 필수)을 설정하세요.

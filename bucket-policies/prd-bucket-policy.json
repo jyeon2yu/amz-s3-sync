@@ -10,14 +10,29 @@
         "arn:aws:s3:::amzn-s3-prd-source",
         "arn:aws:s3:::amzn-s3-prd-source/*"
       ],
-      "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
     },
     {
       "Sid": "AllowSyncLambdaReadSources",
       "Effect": "Allow",
-      "Principal": { "AWS": "<SYNC_ROLE_ARN>" },
+      "Principal": {
+        "AWS": "<SYNC_ROLE_ARN>"
+      },
       "Action": "s3:GetObject",
       "Resource": "arn:aws:s3:::amzn-s3-prd-source/sources/*"
+    },
+    {
+      "Sid": "AllowSyncLambdaListBucket",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "<SYNC_ROLE_ARN>"
+      },
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::amzn-s3-prd-source"
     }
   ]
 }
