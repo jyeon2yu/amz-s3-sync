@@ -1,0 +1,351 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: amzn-s3-prd-source -> amzn-s3-dev-source S3 sync (EventBridge + Lambda server-side copy, failure mail, daily report)
+
+Parameters:
+  SourceBucket:
+    Type: String
+    Default: amzn-s3-prd-source
+  DestBucket:
+    Type: String
+    Default: amzn-s3-dev-source
+  DestPrefix:
+    Type: String
+    Default: ""
+    Description: 대상 버킷에 붙일 prefix (예 raw/). 빈 값이면 소스와 같은 경로
+  SourceNames:
+    Type: String
+    Description: "복사 대상 소스 이름 (콤마 구분). sources/{이름}/{yyyymmdd}/data/ 하위 파일 전체가 대상. 예 sales_hybris,sales_pos"
+  NotifyEmail:
+    Type: String
+    Description: 실패 알림과 일일 리포트를 받을 이메일
+
+Resources:
+  # =====================================================================
+  # 1) 복사 Lambda: S3 Object Created -> 대상 버킷으로 서버 사이드 복사
+  # =====================================================================
+  SyncFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SyncLogGroup
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      Runtime: python3.12
+      Handler: index.handler
+      Architectures: [arm64]   # x86 대비 약 20% 저렴
+      MemorySize: 256          # 서버 사이드 복사라 메모리 거의 불필요
+      Timeout: 900             # 대용량 multipart copy 대비 최대치
+      Role: !GetAtt SyncRole.Arn
+      Environment:
+        Variables:
+          DEST_BUCKET: !Ref DestBucket
+          DEST_PREFIX: !Ref DestPrefix
+          SOURCE_NAMES: !Ref SourceNames
+      Code:
+        ZipFile: |
+          import json, logging, os, re
+          from urllib.parse import unquote_plus
+          import boto3
+          from boto3.s3.transfer import TransferConfig
+          from botocore.exceptions import ClientError
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+          s3 = boto3.client("s3")
+
+          DEST = os.environ["DEST_BUCKET"]
+          DEST_PREFIX = os.environ.get("DEST_PREFIX", "")
+          NAMES = [n.strip().strip("/") for n in os.environ["SOURCE_NAMES"].split(",") if n.strip()]
+          # 대상: sources/{이름}/{yyyymmdd}/data/ 하위의 모든 파일
+          TARGET = re.compile(r"^sources/(%s)/(\d{8})/data/.*[^/]$" % "|".join(map(re.escape, NAMES)))
+          # 1GB 이하: CopyObject 1회 / 초과: 256MB 단위 병렬 multipart copy (5GB 초과 지원)
+          CFG = TransferConfig(multipart_threshold=1 << 30,
+                               multipart_chunksize=256 << 20, max_concurrency=10)
+          NOT_FOUND = {"NoSuchKey", "404"}
+          STALE = {"PreconditionFailed", "412"}  # 이미 더 최신 버전으로 덮어써짐
+
+
+          def copy(bucket, key, etag, size, m):
+              # ETag 일치 시에만 복사 -> 구버전이 최신을 덮어쓰는 경쟁 상태 방지
+              # TaggingDirective=REPLACE -> 원본 태그를 읽지 않음 (s3:GetObjectTagging 불필요)
+              extra = {"TaggingDirective": "REPLACE"}
+              if etag:
+                  extra["CopySourceIfMatch"] = '"%s"' % etag.strip('"')
+              s3.copy({"Bucket": bucket, "Key": key}, DEST, DEST_PREFIX + key,
+                      ExtraArgs=extra, Config=CFG)
+              # 일일 리포트가 집계하는 로그 (JSON 한 줄)
+              print(json.dumps({"status": "copied", "source": m.group(1), "date": m.group(2),
+                                "key": key, "size": size}))
+
+
+          def handler(event, context):
+              d = event["detail"]
+              bucket, raw = d["bucket"]["name"], d["object"]["key"]
+              etag, size = d["object"].get("etag"), d["object"].get("size", 0)
+              # 키가 URL 인코딩된 경우 대비: 디코딩한 키 먼저, 없으면 원래 키로 시도
+              for key in dict.fromkeys([unquote_plus(raw), raw]):
+                  m = TARGET.match(key)
+                  if not m:
+                      continue
+                  try:
+                      return copy(bucket, key, etag, size, m)
+                  except ClientError as e:
+                      code = e.response.get("Error", {}).get("Code", "")
+                      if code in STALE:
+                          log.info("skip (newer version exists): %s", key)
+                          return
+                      if code not in NOT_FOUND:
+                          raise  # 재시도 2회 후에도 실패하면 NotifyFunction이 메일 발송
+              log.info("skip (not target or not found): %s", raw)
+
+  SyncLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}
+      RetentionInDays: 14   # 로그 비용 절감 (리포트는 최근 24시간만 조회)
+
+  SyncRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: s3-sync
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${SourceBucket}/sources/*
+              - Effect: Allow
+                Action: [s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub arn:aws:s3:::${DestBucket}/${DestPrefix}*
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt SyncLogGroup.Arn
+              - Effect: Allow   # 최종 실패 시 NotifyFunction 호출 (OnFailure destination)
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt NotifyFunction.Arn
+
+  # 재시도 2회 후에도 실패하면 이벤트 원본 + 에러 내용을 NotifyFunction으로 전달
+  SyncInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref SyncFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 2
+      DestinationConfig:
+        OnFailure:
+          Destination: !GetAtt NotifyFunction.Arn
+
+  ObjectCreatedRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [Object Created]   # 신규 생성 + 덮어쓰기
+        detail:
+          bucket:
+            name: [!Ref SourceBucket]
+          object:
+            key: [{ prefix: sources/ }]
+      Targets:
+        - Id: sync
+          Arn: !GetAtt SyncFunction.Arn
+
+  SyncInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SyncFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ObjectCreatedRule.Arn
+
+  # =====================================================================
+  # 2) 알림 Lambda: (a) 복사 최종 실패 시 상세 메일  (b) 매일 08:00 KST 일일 리포트
+  # =====================================================================
+  NotifyFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-notify
+      Runtime: python3.12
+      Handler: index.handler
+      Architectures: [arm64]
+      MemorySize: 128
+      Timeout: 120
+      Role: !GetAtt NotifyRole.Arn
+      Environment:
+        Variables:
+          TOPIC_ARN: !Ref NotifyTopic
+          SYNC_LOG_GROUP: !Ref SyncLogGroup
+          NOTIFY_LOG_GROUP: !Ref NotifyLogGroup
+          DEST_BUCKET: !Ref DestBucket
+          DEST_PREFIX: !Ref DestPrefix
+      Code:
+        ZipFile: |
+          import json, os, re, time
+          from datetime import datetime, timedelta, timezone
+          from urllib.parse import unquote_plus
+          import boto3
+
+          sns, logs = boto3.client("sns"), boto3.client("logs")
+          E = os.environ
+          KST = timezone(timedelta(hours=9))
+          HINT = {
+              "AccessDenied": "권한 부족: IAM 역할/버킷 정책/KMS 권한 확인",
+              "NoSuchBucket": "버킷 이름 확인",
+              "SlowDown": "S3 요청 과다: backfill.sh로 재복사",
+              "EventAgeExceeded": "이벤트 만료: backfill.sh로 재복사",
+          }
+
+
+          def handler(event, context):
+              if event.get("action") == "daily_report":
+                  return report()
+              if "requestPayload" in event:
+                  return failure(event)
+
+
+          def failure(e):
+              d = e["requestPayload"]["detail"]
+              key = unquote_plus(d["object"]["key"])
+              res = e.get("responsePayload") or {}
+              ctx = e.get("requestContext", {})
+              msg = res.get("errorMessage") or ctx.get("condition", "")
+              m = re.search(r"\((\w+)\)", msg)
+              code = m.group(1) if m else res.get("errorType") or ctx.get("condition", "Unknown")
+              if "timed out" in msg:
+                  code = "Timeout"
+              print(json.dumps({"status": "failed", "key": key, "error": code, "message": msg}))
+              body = "\n".join([
+                  "S3 파일 복사 실패 (자동 재시도 포함 %s회 시도)" % ctx.get("approximateInvokeCount", 3),
+                  "",
+                  "- 폴더: s3://%s/%s/" % (d["bucket"]["name"], key.rsplit("/", 1)[0]),
+                  "- 파일: %s" % key.rsplit("/", 1)[-1],
+                  "- 대상: s3://%s/%s%s" % (E["DEST_BUCKET"], E["DEST_PREFIX"], key),
+                  "- 크기: %s" % human(d["object"].get("size", 0)),
+                  "- 오류: %s" % code,
+                  "- 원인: %s" % msg,
+                  "- 조치: %s" % HINT.get(code, "원인 해결 후 backfill.sh로 재복사"),
+                  "- 발생: %s KST" % datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
+              ])
+              publish("[S3 Sync] FAILED %s: %s" % (code, key), body)
+
+
+          def report():
+              end = datetime.now(KST)
+              start = end - timedelta(days=1)
+              ok = query(E["SYNC_LOG_GROUP"], start, end,
+                         'filter status="copied" | stats count(*) as files, sum(size) as bytes by source, date')
+              ok.sort(key=lambda r: (r["source"], r["date"]))
+              ng = query(E["NOTIFY_LOG_GROUP"], start, end,
+                         'filter status="failed" | fields key, error | sort @timestamp asc')
+              files = sum(int(r["files"]) for r in ok)
+              total = sum(float(r.get("bytes") or 0) for r in ok)
+              lines = ["기간: %s ~ %s (KST)" % (start.strftime("%Y-%m-%d %H:%M"), end.strftime("%Y-%m-%d %H:%M")),
+                       "결과: 성공 %d개 (%s) / 실패 %d개" % (files, human(total), len(ng)), "",
+                       "[처리 내역] 소스 / 날짜 폴더 / 파일 수 / 용량"]
+              lines += ["  %s / %s / %s개 / %s" % (r["source"], r["date"], r["files"], human(float(r.get("bytes") or 0))) for r in ok]
+              if not ok:
+                  lines.append("  처리된 파일 없음 (소스 파일/EventBridge 설정 확인)")
+              if ng:
+                  lines += ["", "[실패 내역] 오류 / 파일 (상세 원인은 실패 알림 메일)"]
+                  lines += ["  %s / %s" % (r["error"], r["key"]) for r in ng]
+              publish("[S3 Sync] Daily report %s - OK %d, FAILED %d" % (end.strftime("%Y-%m-%d"), files, len(ng)),
+                      "\n".join(lines))
+
+
+          def query(group, start, end, q):
+              qid = logs.start_query(logGroupName=group, startTime=int(start.timestamp()),
+                                     endTime=int(end.timestamp()), queryString=q, limit=10000)["queryId"]
+              while True:
+                  r = logs.get_query_results(queryId=qid)
+                  if r["status"] not in ("Scheduled", "Running"):
+                      break
+                  time.sleep(1)
+              if r["status"] != "Complete":
+                  raise RuntimeError("query %s" % r["status"])
+              return [{f["field"]: f["value"] for f in row} for row in r["results"]]
+
+
+          def human(n):
+              n = float(n or 0)
+              for u in ("B", "KB", "MB", "GB"):
+                  if n < 1024:
+                      return "%.1f %s" % (n, u)
+                  n /= 1024
+              return "%.1f TB" % n
+
+
+          def publish(subject, body):
+              subject = subject.encode("ascii", "replace").decode()[:100]
+              sns.publish(TopicArn=E["TOPIC_ARN"], Subject=subject, Message=body)
+
+  NotifyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-notify
+      RetentionInDays: 14
+
+  NotifyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: notify
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref NotifyTopic
+              - Effect: Allow
+                Action: logs:StartQuery
+                Resource: [!GetAtt SyncLogGroup.Arn, !GetAtt NotifyLogGroup.Arn]
+              - Effect: Allow
+                Action: logs:GetQueryResults
+                Resource: "*"
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt NotifyLogGroup.Arn
+
+  NotifyTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${AWS::StackName}-notify
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref NotifyEmail
+
+  # 매일 08:00 KST (= 23:00 UTC 전날). 한국은 서머타임이 없어 고정 가능
+  DailyReportRule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: cron(0 23 * * ? *)
+      Targets:
+        - Id: daily-report
+          Arn: !GetAtt NotifyFunction.Arn
+          Input: '{"action": "daily_report"}'
+
+  DailyReportPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotifyFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DailyReportRule.Arn
+
+Outputs:
+  SyncFunctionName:
+    Value: !Ref SyncFunction
+  NotifyFunctionName:
+    Value: !Ref NotifyFunction
+  NotifyTopicArn:
+    Value: !Ref NotifyTopic

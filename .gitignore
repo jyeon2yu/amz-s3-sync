@@ -1,0 +1,22 @@
+# --- 비밀정보: 절대 커밋 금지 ---
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+.aws/
+credentials
+*credentials*.json
+*.tfvars
+samconfig.toml
+# 배포 파라미터 파일 (이메일 등 환경별 값)
+parameters*.json
+params*.json
+
+# --- 빌드/OS 산출물 ---
+*.zip
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
