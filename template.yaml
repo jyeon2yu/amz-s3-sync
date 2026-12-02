@@ -181,10 +181,10 @@ Resources:
           TOPIC_ARN: !Ref NotifyTopic
           SYNC_LOG_GROUP: !Ref SyncLogGroup
           NOTIFY_LOG_GROUP: !Ref NotifyLogGroup
-          DEST_BUCKET: !Ref DestBucket
-          DEST_PREFIX: !Ref DestPrefix
       Code:
         ZipFile: |
+          # (a) 복사 최종 실패 시 메일: 폴더 / 파일 / 원인
+          # (b) 매일 08:00 KST 리포트: 소스/폴더별 복사 파일 수 + 실패 목록
           import json, os, re, time
           from datetime import datetime, timedelta, timezone
           from urllib.parse import unquote_plus
@@ -192,69 +192,41 @@ Resources:
 
           sns, logs = boto3.client("sns"), boto3.client("logs")
           E = os.environ
-          KST = timezone(timedelta(hours=9))
-          HINT = {
-              "AccessDenied": "권한 부족: IAM 역할/버킷 정책/KMS 권한 확인",
-              "NoSuchBucket": "버킷 이름 확인",
-              "SlowDown": "S3 요청 과다: backfill.sh로 재복사",
-              "EventAgeExceeded": "이벤트 만료: backfill.sh로 재복사",
-          }
 
 
           def handler(event, context):
               if event.get("action") == "daily_report":
-                  return report()
-              if "requestPayload" in event:
-                  return failure(event)
+                  report()
+              elif "requestPayload" in event:
+                  failure(event)
 
 
           def failure(e):
-              d = e["requestPayload"]["detail"]
-              key = unquote_plus(d["object"]["key"])
-              res = e.get("responsePayload") or {}
-              ctx = e.get("requestContext", {})
-              msg = res.get("errorMessage") or ctx.get("condition", "")
-              m = re.search(r"\((\w+)\)", msg)
-              code = m.group(1) if m else res.get("errorType") or ctx.get("condition", "Unknown")
-              if "timed out" in msg:
-                  code = "Timeout"
-              print(json.dumps({"status": "failed", "key": key, "error": code, "message": msg}))
-              body = "\n".join([
-                  "S3 파일 복사 실패 (자동 재시도 포함 %s회 시도)" % ctx.get("approximateInvokeCount", 3),
-                  "",
-                  "- 폴더: s3://%s/%s/" % (d["bucket"]["name"], key.rsplit("/", 1)[0]),
-                  "- 파일: %s" % key.rsplit("/", 1)[-1],
-                  "- 대상: s3://%s/%s%s" % (E["DEST_BUCKET"], E["DEST_PREFIX"], key),
-                  "- 크기: %s" % human(d["object"].get("size", 0)),
-                  "- 오류: %s" % code,
-                  "- 원인: %s" % msg,
-                  "- 조치: %s" % HINT.get(code, "원인 해결 후 backfill.sh로 재복사"),
-                  "- 발생: %s KST" % datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S"),
-              ])
-              publish("[S3 Sync] FAILED %s: %s" % (code, key), body)
+              key = unquote_plus(e["requestPayload"]["detail"]["object"]["key"])
+              msg = (e.get("responsePayload") or {}).get("errorMessage") or e["requestContext"]["condition"]
+              m = re.search(r"\((\w+)\)", msg)  # 예: An error occurred (AccessDenied) ...
+              code = m.group(1) if m else "Timeout" if "timed out" in msg else "Error"
+              folder, name = key.rsplit("/", 1)
+              print(json.dumps({"status": "failed", "key": key, "error": code}))
+              publish("[S3 Sync] FAILED %s: %s" % (code, key),
+                      "폴더: %s/\n파일: %s\n원인: %s" % (folder, name, msg))
 
 
           def report():
-              end = datetime.now(KST)
+              end = datetime.now(timezone(timedelta(hours=9)))
               start = end - timedelta(days=1)
               ok = query(E["SYNC_LOG_GROUP"], start, end,
-                         'filter status="copied" | stats count(*) as files, sum(size) as bytes by source, folder')
-              ok.sort(key=lambda r: (r["source"], r["folder"]))
+                         'filter status="copied" | stats count(*) as files by source, folder')
               ng = query(E["NOTIFY_LOG_GROUP"], start, end,
-                         'filter status="failed" | fields key, error | sort @timestamp asc')
-              files = sum(int(r["files"]) for r in ok)
-              total = sum(float(r.get("bytes") or 0) for r in ok)
-              lines = ["기간: %s ~ %s (KST)" % (start.strftime("%Y-%m-%d %H:%M"), end.strftime("%Y-%m-%d %H:%M")),
-                       "결과: 성공 %d개 (%s) / 실패 %d개" % (files, human(total), len(ng)), "",
-                       "[처리 내역] 소스 / 폴더 / 파일 수 / 용량"]
-              lines += ["  %s / %s / %s개 / %s" % (r["source"], r["folder"], r["files"], human(float(r.get("bytes") or 0))) for r in ok]
-              if not ok:
-                  lines.append("  처리된 파일 없음 (소스 파일/EventBridge 설정 확인)")
-              if ng:
-                  lines += ["", "[실패 내역] 오류 / 파일 (상세 원인은 실패 알림 메일)"]
-                  lines += ["  %s / %s" % (r["error"], r["key"]) for r in ng]
-              publish("[S3 Sync] Daily report %s - OK %d, FAILED %d" % (end.strftime("%Y-%m-%d"), files, len(ng)),
-                      "\n".join(lines))
+                         'filter status="failed" | fields key, error')
+              ok.sort(key=lambda r: (r["source"], r["folder"]))
+              total = sum(int(r["files"]) for r in ok)
+              lines = ["%s ~ %s KST" % (start.strftime("%m-%d %H:%M"), end.strftime("%m-%d %H:%M")),
+                       "성공 %d / 실패 %d" % (total, len(ng)), ""]
+              lines += ["%s/%s: %s개" % (r["source"], r["folder"], r["files"]) for r in ok]
+              lines += ["실패 %s: %s" % (r["error"], r["key"]) for r in ng]
+              publish("[S3 Sync] Daily report %s - OK %d, FAILED %d"
+                      % (end.strftime("%Y-%m-%d"), total, len(ng)), "\n".join(lines))
 
 
           def query(group, start, end, q):
@@ -266,22 +238,14 @@ Resources:
                       break
                   time.sleep(1)
               if r["status"] != "Complete":
-                  raise RuntimeError("query %s" % r["status"])
+                  raise RuntimeError("query " + r["status"])
               return [{f["field"]: f["value"] for f in row} for row in r["results"]]
 
 
-          def human(n):
-              n = float(n or 0)
-              for u in ("B", "KB", "MB", "GB"):
-                  if n < 1024:
-                      return "%.1f %s" % (n, u)
-                  n /= 1024
-              return "%.1f TB" % n
-
-
           def publish(subject, body):
-              subject = subject.encode("ascii", "replace").decode()[:100]
-              sns.publish(TopicArn=E["TOPIC_ARN"], Subject=subject, Message=body)
+              # SNS 제목: ASCII, 100자 이내
+              sns.publish(TopicArn=E["TOPIC_ARN"], Message=body,
+                          Subject=subject.encode("ascii", "replace").decode()[:100])
 
   NotifyLogGroup:
     Type: AWS::Logs::LogGroup
