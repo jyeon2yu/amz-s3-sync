@@ -1,0 +1,15 @@
+# CloudFormation Git sync deployment file.
+# PUBLIC REPOSITORY: never put secrets, email addresses or account IDs here.
+# The alert email is stored in SSM Parameter Store; only its name is referenced.
+template-file-path: ./template.yaml
+parameters:
+  SourceBucket: amzn-s3-prd-source
+  DestBucket: amzn-s3-dev-source
+  DestPrefix: ""
+  SourceNames: "*"
+  NotifyEmailParameter: /amzn-s3-prd-to-dev-sync/notify-email
+  Environment: dev
+tags:
+  Project: amzn-s3-prd-to-dev-sync
+  Environment: dev
+  ManagedBy: cloudformation

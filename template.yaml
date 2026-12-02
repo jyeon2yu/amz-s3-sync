@@ -20,11 +20,12 @@ Parameters:
     Description: "* = every source under sources/ (new sources are picked up automatically). Or limit to names, comma separated (e.g. sales_hybris,sales_kor). Copies every file under sources/{name}/ (any depth)."
     AllowedPattern: "^\\*$|^[^/,*\\s]+(,[^/,*\\s]+)*$"
     ConstraintDescription: "Use * for all sources, or names only, comma separated, no slashes or spaces (e.g. sales_hybris,sales_kor). Not sources/sales_kor/."
-  NotifyEmail:
-    Type: String
-    Description: Email address for failure alerts and the daily report
-    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
-    ConstraintDescription: Must be a valid email address.
+  NotifyEmailParameter:
+    # The email address is read from SSM Parameter Store at deploy time,
+    # so it never appears in this public repository or the deployment file.
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /amzn-s3-prd-to-dev-sync/notify-email
+    Description: "SSM parameter NAME (not the email) holding the alert/report email address. Create it first: SSM Parameter Store, type String."
   Environment:
     Type: String
     Default: dev
@@ -354,7 +355,7 @@ Resources:
       TopicName: !Sub ${AWS::StackName}-notify
       Subscription:
         - Protocol: email
-          Endpoint: !Ref NotifyEmail
+          Endpoint: !Ref NotifyEmailParameter
 
   # Daily 08:00 KST (= 23:00 UTC previous day). Korea has no DST.
   DailyReportRule:

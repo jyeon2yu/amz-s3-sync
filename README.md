@@ -28,19 +28,48 @@ S3 콘솔 → `amzn-s3-prd-source` → 속성(Properties) → 이벤트 알림(E
 
 > CLI의 `put-bucket-notification-configuration`은 기존 알림 설정을 통째로 덮어쓰므로 콘솔에서 켜는 것을 권장합니다.
 
-### 2. 스택 배포
+### 2. 알림 이메일을 Parameter Store에 등록 (최초 1회)
+이메일 주소는 public 저장소에 두지 않고 AWS 계정의 SSM Parameter Store에 저장합니다. 템플릿은 이름만 참조합니다.
+
+Systems Manager 콘솔 → **Parameter Store** → 파라미터 생성
+- 이름: `/amzn-s3-prd-to-dev-sync/notify-email`
+- 유형: **String** (SecureString은 CloudFormation 파라미터로 읽을 수 없음)
+- 값: 알림을 받을 이메일 주소
+
+또는 CloudShell에서:
+```bash
+aws ssm put-parameter --name /amzn-s3-prd-to-dev-sync/notify-email --type String --value "<이메일 주소>"
+```
+이메일을 바꾸려면 이 값을 수정한 뒤 스택을 업데이트하세요.
+
+### 3. 스택 배포 (둘 중 하나)
+
+**A. GitHub 연동 (Git sync, 권장)** — `main` 브랜치에 push하면 자동 배포
+CloudFormation → 스택 생성 → **Git에서 동기화** 에서 다음 값을 입력합니다.
+
+| 항목 | 값 |
+|---|---|
+| 연결 | GitHub 연결 (저장소가 목록에 안 보이면 GitHub → Settings → Applications → **AWS Connector for GitHub** → Configure → Repository access에 `amz-s3-sync` 추가 후 새로고침) |
+| 리포지토리 | `jyeon2yu/amz-s3-sync` |
+| 브랜치 | `main` |
+| 배포 파일 경로 | `deployment/dev.yaml` (저장소에 이미 있음) |
+| IAM 역할 | 기본 역할 사용 (역할 이름은 비워도 됨) |
+| 풀 리퀘스트에서 댓글 활성화 | **끄기** (public 저장소라 변경 내역이 PR 댓글로 공개됨) |
+| 배포 파일 파라미터 / 태그 | **비워 둠** (`deployment/dev.yaml`에 이미 있음) |
+
+파라미터(`SourceNames`, `DestPrefix` 등)를 바꾸려면 `deployment/dev.yaml`을 수정해 push합니다. 이 파일에는 이메일·키·계정 ID를 넣지 마세요.
+
+**B. CLI로 직접 배포**
 ```bash
 aws cloudformation deploy \
   --template-file template.yaml \
   --stack-name amzn-s3-prd-to-dev-sync \
-  --capabilities CAPABILITY_IAM \
-  --parameter-overrides \
-      NotifyEmail="you@example.com"
+  --capabilities CAPABILITY_IAM
 ```
-콘솔을 쓰려면 CloudFormation → 스택 생성 → `template.yaml` 업로드 → 파라미터 입력.
+콘솔을 쓰려면 CloudFormation → 스택 생성 → `template.yaml` 업로드 → 파라미터 확인.
 
-### 3. 메일 구독 확인
-배포 직후 `NotifyEmail`로 "AWS Notification - Subscription Confirmation" 메일이 옵니다. **Confirm subscription** 을 눌러야 메일이 발송됩니다.
+### 3-1. 메일 구독 확인
+배포 직후 Parameter Store에 등록한 이메일로 "AWS Notification - Subscription Confirmation" 메일이 옵니다. **Confirm subscription** 을 눌러야 메일이 발송됩니다.
 여러 명이 받으려면 SNS 콘솔 → 토픽 `amzn-s3-prd-to-dev-sync-notify` → 구독 생성(이메일)으로 추가하세요.
 
 ### 4. 과거 데이터 일괄 복사 (2023-10-01 ~ 오늘)
@@ -126,6 +155,7 @@ Resource Groups & Tag Editor 콘솔 → 저장된 리소스 그룹 → `amzn-s3-
 ## 보안
 - 이 저장소는 **public** 입니다. 비밀번호, Access Key, 토큰, 실제 이메일 주소, AWS 계정 ID를 커밋하지 마세요.
 - AWS 인증은 Access Key를 파일에 저장하지 말고 **AWS CloudShell** 또는 **IAM Identity Center(SSO)** 로그인을 사용하세요.
-- `NotifyEmail` 같은 환경별 값은 배포 명령의 `--parameter-overrides`로만 전달합니다. 파라미터 파일(`parameters*.json`)과 `.env`, 키 파일은 `.gitignore`로 커밋이 차단되어 있습니다.
+- 알림 이메일은 SSM Parameter Store(`/amzn-s3-prd-to-dev-sync/notify-email`)에만 저장하고, 템플릿과 `deployment/dev.yaml`에는 파라미터 이름만 둡니다. 파라미터 파일(`parameters*.json`)과 `.env`, 키 파일은 `.gitignore`로 커밋이 차단되어 있습니다.
 - 템플릿의 IAM 권한은 최소 권한입니다: 소스는 `sources/*` 읽기(`s3:GetObject`)만, 대상은 쓰기(`s3:PutObject`)만 허용합니다.
 - GitHub 저장소 설정 → *Code security* 에서 **Secret scanning** 과 **Push protection** 이 켜져 있는지 확인하세요. 키가 포함된 커밋의 push를 GitHub이 차단합니다.
+- Git sync를 쓰면 `main`에 push하는 사람이 곧 AWS에 배포하는 사람입니다. GitHub 저장소 Settings → Branches에서 `main` 브랜치 보호 규칙(직접 push 제한, PR 리뷰 필수)을 설정하세요.
