@@ -251,12 +251,13 @@ Resources:
           NOTIFY_LOG_GROUP: !Ref NotifyLogGroup
       # Code notes (outside ZipFile to stay under the 4096-byte inline limit):
       # - failure(): OnFailure destination of SyncFunction. Only logs one JSON line
-      #   (key, error code, message); no mail per file (avoids mail storms).
-      # - digest(): every 15 min, one mail listing failures logged in the previous
-      #   15-min window (ends 2 min before the run for log ingestion lag), max MAX_NG.
-      # - report(): 08:00 KST mail, files per source/folder (max MAX_ROWS rows) and
-      #   failed files (max MAX_NG). publish() also caps the body at 200 KB (SNS: 256 KB).
-      # - Template is ASCII-only; Korean labels are unicode escapes.
+      #   (key, error code, message) for investigation in CloudWatch; nothing is mailed per file.
+      # - digest(): every 15 min, if anything failed in the previous 15-min window (ends 2 min
+      #   before the run for log ingestion lag): one mail "total N, M failed". No file names.
+      # - report(): 08:00 KST mail "total N, X succeeded / M failed" + copied files per
+      #   source/folder (max MAX_ROWS rows). No file names. Body capped at 200 KB (SNS: 256 KB).
+      # - Template is ASCII-only; Korean text is unicode escapes:
+      #   FAIL_FMT = "<total> of which <M> failed", REPORT_FMT = "<total> of which <X> ok / <M> failed"
       Code:
         ZipFile: |
           import json, os, re, time
@@ -266,9 +267,12 @@ Resources:
           sns, logs = boto3.client("sns"), boto3.client("logs")
           E = os.environ
           KST = timezone(timedelta(hours=9))
-          FOLDER, FILE, CAUSE = "\ud3f4\ub354", "\ud30c\uc77c", "\uc6d0\uc778"
-          OK, NG, UNIT, MORE = "\uc131\uacf5", "\uc2e4\ud328", "\uac1c", "\uc678"
-          MAX_ROWS, MAX_NG = 300, 50
+          FAIL_FMT = "\ucd1d %d\uac74 \uc911 %d\uac74 \uc2e4\ud328"
+          REPORT_FMT = "\ucd1d %d\uac74 \uc911 %d\uac74 \uc131\uacf5 / %d\uac74 \uc2e4\ud328"
+          UNIT, MORE = "\uac1c", "\uc678"
+          MAX_ROWS = 300
+          COPIED = 'filter status="copied" | stats count(*) as n'
+          FAILED = 'filter status="failed" | stats count(*) as n by error'
 
 
           def handler(event, context):
@@ -290,46 +294,37 @@ Resources:
                                ensure_ascii=False))
 
 
+          def counts(start, end):
+              ok = query(E["SYNC_LOG_GROUP"], start, end, COPIED)
+              ng = query(E["NOTIFY_LOG_GROUP"], start, end, FAILED)
+              return (int(ok[0]["n"]) if ok else 0), sum(int(r["n"]) for r in ng), sorted(r["error"] for r in ng)
+
+
           def digest(t):
               end = datetime.fromisoformat(t.replace("Z", "+00:00")).replace(second=0) - timedelta(minutes=2)
               start = end - timedelta(minutes=15)
-              ng = query(E["NOTIFY_LOG_GROUP"], start, end,
-                         'filter status="failed" | fields key, error, msg | sort @timestamp asc')
+              ok, ng, codes = counts(start, end)
               if not ng:
                   return
-              lines = []
-              for r in ng[:MAX_NG]:
-                  folder, name = r["key"].rsplit("/", 1)
-                  lines += ["%s: %s/" % (FOLDER, folder), "%s: %s" % (FILE, name),
-                            "%s: %s" % (CAUSE, r.get("msg") or r["error"]), ""]
-              lines += more(ng, MAX_NG)
-              codes = ",".join(sorted({r["error"] for r in ng}))
-              publish("[S3 Sync] FAILED %d (%s) %s~%s KST" % (len(ng), codes,
-                      start.astimezone(KST).strftime("%H:%M"), end.astimezone(KST).strftime("%H:%M")),
-                      "\n".join(lines))
+              span = "%s~%s KST" % (start.astimezone(KST).strftime("%H:%M"), end.astimezone(KST).strftime("%H:%M"))
+              publish("[S3 Sync] FAILED %d/%d (%s) %s" % (ng, ok + ng, ",".join(codes), span),
+                      "%s\n%s" % (span, FAIL_FMT % (ok + ng, ng)))
 
 
           def report():
               end = datetime.now(KST)
               start = end - timedelta(days=1)
-              ok = query(E["SYNC_LOG_GROUP"], start, end,
-                         'filter status="copied" | stats count(*) as files by source, folder')
-              ng = query(E["NOTIFY_LOG_GROUP"], start, end,
-                         'filter status="failed" | fields key, error')
-              ok.sort(key=lambda r: (r["source"], r["folder"]))
-              total = sum(int(r["files"]) for r in ok)
+              ok, ng, _ = counts(start, end)
+              rows = query(E["SYNC_LOG_GROUP"], start, end,
+                           'filter status="copied" | stats count(*) as files by source, folder')
+              rows.sort(key=lambda r: (r["source"], r["folder"]))
               lines = ["%s ~ %s KST" % (start.strftime("%m-%d %H:%M"), end.strftime("%m-%d %H:%M")),
-                       "%s %d / %s %d" % (OK, total, NG, len(ng)), ""]
-              lines += ["%s/%s: %s%s" % (r["source"], r["folder"], r["files"], UNIT) for r in ok[:MAX_ROWS]]
-              lines += more(ok, MAX_ROWS)
-              lines += ["%s %s: %s" % (NG, r["error"], r["key"]) for r in ng[:MAX_NG]]
-              lines += more(ng, MAX_NG)
-              publish("[S3 Sync] Daily report %s - OK %d, FAILED %d"
-                      % (end.strftime("%Y-%m-%d"), total, len(ng)), "\n".join(lines))
-
-
-          def more(rows, n):
-              return ["... %s %d" % (MORE, len(rows) - n)] if len(rows) > n else []
+                       REPORT_FMT % (ok + ng, ok, ng), ""]
+              lines += ["%s/%s: %s%s" % (r["source"], r["folder"], r["files"], UNIT) for r in rows[:MAX_ROWS]]
+              if len(rows) > MAX_ROWS:
+                  lines.append("... %s %d" % (MORE, len(rows) - MAX_ROWS))
+              publish("[S3 Sync] Daily report %s - OK %d/%d, FAILED %d"
+                      % (end.strftime("%Y-%m-%d"), ok, ok + ng, ng), "\n".join(lines))
 
 
           def query(group, start, end, q):
