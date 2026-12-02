@@ -191,12 +191,11 @@ START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_hybris   # 기
 | 태그 | 값 | 용도 |
 |---|---|---|
 | `Project` | 스택 이름 (`amzn-s3-prd-to-dev-sync`) | 프로젝트 전체 비용 |
-| `Environment` | `Environment` 파라미터 (기본 `dev`) | 환경별 비용 |
 | `Component` | `sync` (복사) / `notify` (알림·리포트) | 기능별 비용 |
 | `ManagedBy` | `cloudformation` | 콘솔에서 직접 수정 금지 표시 |
 
 **비용 확인**
-1. (최초 1회) Billing 콘솔 → **Cost allocation tags(비용 할당 태그)** → `Project`, `Environment`, `Component` 선택 → **Activate(활성화)**.
+1. (최초 1회) Billing 콘솔 → **Cost allocation tags(비용 할당 태그)** → `Project`, `Component` 선택 → **Activate(활성화)**.
    활성화 후 최대 24시간 뒤부터 집계되며, 활성화 이전 비용은 소급되지 않습니다.
 2. Cost Explorer → 필터 `Tag: Project = amzn-s3-prd-to-dev-sync` → 그룹 기준 `Tag: Component`.
 

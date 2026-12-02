@@ -34,12 +34,6 @@ Parameters:
     MinValue: 0
     MaxValue: 1000
     Description: "Max concurrent copy Lambdas (reserved concurrency). Protects other Lambdas in this account from a burst. 0 = no limit (not recommended)."
-  Environment:
-    Type: String
-    Default: dev
-    Description: Environment tag value for cost allocation (e.g. dev, prd)
-    AllowedPattern: "^[a-z0-9-]{1,32}$"
-    ConstraintDescription: Lowercase letters, digits and - only (max 32).
 
 Rules:
   # Same bucket would make every copy trigger another copy (infinite loop)
@@ -61,7 +55,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: sync }
         - { Key: ManagedBy, Value: cloudformation }
       FunctionName: !Ref AWS::StackName
@@ -146,7 +139,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: sync }
         - { Key: ManagedBy, Value: cloudformation }
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}
@@ -157,7 +149,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: sync }
         - { Key: ManagedBy, Value: cloudformation }
       AssumeRolePolicyDocument:
@@ -203,7 +194,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: sync }
         - { Key: ManagedBy, Value: cloudformation }
       EventPattern:
@@ -234,7 +224,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
       FunctionName: !Sub ${AWS::StackName}-notify
@@ -352,7 +341,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}-notify
@@ -363,7 +351,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
       AssumeRolePolicyDocument:
@@ -395,7 +382,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
       TopicName: !Sub ${AWS::StackName}-notify
@@ -407,7 +393,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
       ScheduleExpression: cron(0 23 * * ? *)
@@ -430,7 +415,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
       ScheduleExpression: cron(0/15 * * * ? *)
@@ -468,7 +452,6 @@ Resources:
       AlarmActions: [!Ref NotifyTopic]
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
 
@@ -490,7 +473,6 @@ Resources:
       AlarmActions: [!Ref NotifyTopic]
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
 
@@ -512,7 +494,6 @@ Resources:
       AlarmActions: [!Ref NotifyTopic]
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: sync }
         - { Key: ManagedBy, Value: cloudformation }
 
@@ -525,7 +506,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
       FunctionName: !Sub ${AWS::StackName}-subscribers
@@ -593,7 +573,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}-subscribers
@@ -604,7 +583,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
       AssumeRolePolicyDocument:
@@ -648,7 +626,6 @@ Resources:
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: Component, Value: notify }
         - { Key: ManagedBy, Value: cloudformation }
       EventPattern:
@@ -684,7 +661,6 @@ Resources:
               Values: [!Ref AWS::StackName]
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
-        - { Key: Environment, Value: !Ref Environment }
         - { Key: ManagedBy, Value: cloudformation }
 
 Outputs:
