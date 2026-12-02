@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:aws:s3:::amzn-s3-dev-source",
+        "arn:aws:s3:::amzn-s3-dev-source/*"
+      ],
+      "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+    },
+    {
+      "Sid": "AllowSyncLambdaWriteSources",
+      "Effect": "Allow",
+      "Principal": { "AWS": "<SYNC_ROLE_ARN>" },
+      "Action": [ "s3:PutObject", "s3:AbortMultipartUpload" ],
+      "Resource": "arn:aws:s3:::amzn-s3-dev-source/<DEST_PREFIX>sources/*"
+    }
+  ]
+}

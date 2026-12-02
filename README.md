@@ -113,6 +113,26 @@ sales_kor/261201: 12개
 - **일부 소스만 복사해야 할 때**: 스택 업데이트 → 현재 템플릿 사용 → `SourceNames`에 이름 지정 (예: `sales_hybris,sales_kor`). 다시 전체로 돌리려면 `*`.
 - 자동 복사는 이벤트가 생긴 파일(신규/덮어쓰기)만 대상입니다. 배포 전부터 있던 파일이나, 목록에 나중에 추가한 소스의 기존 파일은 `backfill.sh` (또는 `backfill.sh <이름>`)으로 복사하세요.
 
+## 버킷 정책 (prd / dev)
+`bucket-policies/`에 두 버킷의 정책이 있습니다. 스택 배포 후 한 번 적용합니다.
+
+```bash
+./bucket-policies/apply-bucket-policies.sh      # 정책 확인 후 버킷마다 yes 입력
+```
+
+| 버킷 | 규칙 | 내용 |
+|---|---|---|
+| prd (`amzn-s3-prd-source`) | `DenyInsecureTransport` | HTTP(비암호화) 접근 차단 |
+| | `AllowSyncLambdaReadSources` | SyncRole에 `sources/*` 읽기(`s3:GetObject`)만 허용 |
+| dev (`amzn-s3-dev-source`) | `DenyInsecureTransport` | HTTP(비암호화) 접근 차단 |
+| | `AllowSyncLambdaWriteSources` | SyncRole에 `<DestPrefix>sources/*` 쓰기(`s3:PutObject`, `s3:AbortMultipartUpload`)만 허용 |
+
+- **저장소의 정책 파일에는 ARN·계정 ID가 없습니다.** `<SYNC_ROLE_ARN>`, `<DEST_PREFIX>` 자리표시자만 있고, 스크립트가 실행 시점에 스택에서 SyncRole ARN과 `DestPrefix`를 읽어 메모리에서만 채웁니다. 채워진 정책을 파일로 저장하지 않으며, 혹시 만들더라도 `*.rendered.json`, `*-filled.json`, `bucket-policies/*.local.json`은 `.gitignore`로 커밋이 차단됩니다.
+- Principal에는 **IAM 역할 ARN**(`arn:aws:iam::...:role/...SyncRole...`)이 들어갑니다. Lambda 함수 ARN을 넣으면 `Invalid principal in policy` 오류가 납니다.
+- 운영 버킷의 기존 접근(SFTP 등)을 끊지 않도록 "이 역할 외 전부 거부" 규칙은 넣지 않았습니다.
+- 버킷에 기존 정책이 있으면 덮어쓰지 않고 중단합니다. 이때는 S3 콘솔에서 기존 정책에 위 문(Statement)을 추가하세요.
+- 같은 AWS 계정이면 허용 규칙 없이도 IAM 역할 권한으로 동작합니다(허용 규칙은 의도 명시용). 다른 계정이면 허용 규칙이 반드시 필요합니다.
+
 ## dev 버킷 보관 기간 (90일 후 파기)
 `amzn-s3-dev-source`의 `sources/` 아래 파일은 **dev에 복사된 날부터 90일**이 지나면 영구 삭제됩니다. 버킷이 이 스택 밖에 있어 템플릿 대신 스크립트로 한 번 적용합니다.
 

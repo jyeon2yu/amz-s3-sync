@@ -20,3 +20,8 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+
+# 실제 ARN/계정 ID가 채워진 정책 파일은 커밋 금지 (저장소에는 자리표시자 버전만)
+*.rendered.json
+*-filled.json
+bucket-policies/*.local.json

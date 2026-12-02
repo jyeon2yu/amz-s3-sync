@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:aws:s3:::amzn-s3-prd-source",
+        "arn:aws:s3:::amzn-s3-prd-source/*"
+      ],
+      "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+    },
+    {
+      "Sid": "AllowSyncLambdaReadSources",
+      "Effect": "Allow",
+      "Principal": { "AWS": "<SYNC_ROLE_ARN>" },
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::amzn-s3-prd-source/sources/*"
+    }
+  ]
+}
