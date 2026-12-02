@@ -113,6 +113,23 @@ sales_kor/261201: 12개
 - **일부 소스만 복사해야 할 때**: 스택 업데이트 → 현재 템플릿 사용 → `SourceNames`에 이름 지정 (예: `sales_hybris,sales_kor`). 다시 전체로 돌리려면 `*`.
 - 자동 복사는 이벤트가 생긴 파일(신규/덮어쓰기)만 대상입니다. 배포 전부터 있던 파일이나, 목록에 나중에 추가한 소스의 기존 파일은 `backfill.sh` (또는 `backfill.sh <이름>`)으로 복사하세요.
 
+## dev 버킷 보관 기간 (90일 후 파기)
+`amzn-s3-dev-source`의 `sources/` 아래 파일은 **dev에 복사된 날부터 90일**이 지나면 영구 삭제됩니다. 버킷이 이 스택 밖에 있어 템플릿 대신 스크립트로 한 번 적용합니다.
+
+```bash
+./lifecycle/apply-dev-lifecycle.sh      # 규칙 확인 후 yes 입력
+```
+
+| 규칙 | 내용 |
+|---|---|
+| `sync-sources-expire-90d` | `sources/` 아래 파일 90일 후 삭제, 버전 관리 시 이전 버전 1일 후 삭제, 미완료 multipart 업로드 7일 후 정리 |
+| `sync-sources-remove-delete-markers` | 버전 관리 시 남는 삭제 표식 정리 |
+
+- 기준일은 **dev에 복사된 날(LastModified)**입니다. 데이터의 날짜 폴더 이름과 무관합니다. backfill로 과거 데이터를 복사하면 그날부터 90일간 보관되고, 원본이 덮어써져 다시 복사되면 90일이 새로 시작됩니다.
+- `sources/` 밖의 dev 버킷 데이터는 영향을 받지 않습니다. 스택의 `DestPrefix`를 쓰면 `PREFIX=<DestPrefix>sources/ ./lifecycle/apply-dev-lifecycle.sh`로 실행합니다.
+- 버킷에 기존 수명 주기 규칙이 있으면 스크립트는 덮어쓰지 않고 중단합니다. 이때는 S3 콘솔 → 버킷 → **관리** 탭 → 수명 주기 규칙 생성으로 같은 내용을 추가하세요.
+- S3는 하루 한 번(UTC 자정 무렵) 만료 대상을 처리하므로 실제 삭제는 90일째 날에서 하루 정도 늦을 수 있습니다. 만료된 파일에는 저장 요금이 청구되지 않습니다.
+
 ## 비용 확인 및 모니터링 (태그)
 스택의 모든 리소스(Lambda, IAM 역할, 로그 그룹, SNS 토픽, EventBridge 규칙)에 아래 태그가 자동으로 붙습니다.
 

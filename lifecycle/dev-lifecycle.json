@@ -1,0 +1,18 @@
+{
+  "Rules": [
+    {
+      "ID": "sync-sources-expire-90d",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "sources/" },
+      "Expiration": { "Days": 90 },
+      "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
+    },
+    {
+      "ID": "sync-sources-remove-delete-markers",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "sources/" },
+      "Expiration": { "ExpiredObjectDeleteMarker": true }
+    }
+  ]
+}
