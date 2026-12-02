@@ -231,6 +231,25 @@ s3://amzn-s3-prd-source/sources/sales_kor/test_<yymmdd>/data/test_<HHMMSS>.csv
   `--dryrun` 결과에 `test_`로 시작하지 않는 경로가 있으면 실행하지 마세요.
 - `deployment/dev.yaml`(Git sync)에는 포함되지 않으므로 push해도 자동 배포되지 않습니다.
 
+## 테스트
+AWS에 접속하지 않는 테스트입니다 (S3/SNS/SSM은 moto로 흉내, Logs Insights와 메일 발송은 가짜 객체). `template.yaml`의 인라인 Lambda 코드를 그대로 꺼내 실행합니다.
+
+```bash
+pip install -r requirements-dev.txt
+cfn-lint template.yaml test/test-file-generator.yaml
+pytest
+```
+
+| 파일 | 검증 내용 |
+|---|---|
+| `tests/test_sync.py` | 복사 대상 경로, `+`·`%`·공백·한글 키, 지워진 파일(404) 건너뛰기, 권한 오류(403) 재시도, 덮어쓰기 경쟁, 대용량 multipart, 원본 태그 미조회, `(root)` 묶음 |
+| `tests/test_notify.py` | 실패 시 로그만 기록, 15분 요약·일일 리포트 메일 형식(글자 단위), 메일 크기 제한, 제목 ASCII 대체 |
+| `tests/test_subscribers.py` | 받는 사람 추가·삭제, 대소문자, 확인 대기 구독, 빈 목록 오류, 스택 생성/삭제, 로그 마스킹 |
+| `tests/test_template.py` | 인라인 코드 4096바이트 한도, 템플릿 ASCII 전용, 파라미터 검증, 최소 권한, 배포 파일 일치, 정책·배포 파일에 계정 ID·키·이메일 없음 |
+| `tests/test_scripts.py` | backfill 날짜 필터, 수명 주기·버킷 정책 스크립트의 안전장치 (가짜 `aws` 명령) |
+
+GitHub Actions(`.github/workflows/test.yml`)가 `main` push와 PR마다 위 검사를 실행합니다. 워크플로는 읽기 권한만 갖고 AWS 인증 정보를 쓰지 않으며, 사용하는 Action은 커밋 SHA로 고정되어 있습니다.
+
 ## 운영
 - 복사 로그: CloudWatch `/aws/lambda/amzn-s3-prd-to-dev-sync`
 - 알림 로그: CloudWatch `/aws/lambda/amzn-s3-prd-to-dev-sync-notify`

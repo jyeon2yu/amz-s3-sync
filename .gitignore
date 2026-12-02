@@ -25,3 +25,4 @@ Thumbs.db
 *.rendered.json
 *-filled.json
 bucket-policies/*.local.json
+.pytest_cache/

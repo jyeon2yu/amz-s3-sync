@@ -1,0 +1,89 @@
+"""Static checks on template.yaml, the Git sync deployment file and the bucket policies."""
+import json
+import re
+
+import pytest
+import yaml
+
+from conftest import ROOT, TEMPLATE
+
+FUNCTIONS = ["SyncFunction", "NotifyFunction", "SubscribersFunction"]
+
+
+@pytest.mark.parametrize("fn", FUNCTIONS)
+def test_inline_code_fits_cloudformation_limit(template, fn):
+    code = template["Resources"][fn]["Properties"]["Code"]["ZipFile"]
+    assert len(code.encode()) <= 4096
+    compile(code, fn, "exec")
+
+
+def test_template_is_ascii_only():
+    """Korean in the template turned into ?? after upload once; keep it ASCII."""
+    assert TEMPLATE.read_bytes().isascii()
+
+
+def _pattern(template, name):
+    return template["Parameters"][name]["AllowedPattern"]
+
+
+@pytest.mark.parametrize("value, ok", [
+    ("*", True), ("sales_kor", True), ("sales_hybris,sales_kor", True),
+    ("sources/sales_kor/", False), ("sales_kor/", False), ("sales_kor, sales_pos", False),
+    ("sales_*", False), ("*,sales_kor", False), ("", False),
+])
+def test_source_names_validation(template, value, ok):
+    assert bool(re.fullmatch(_pattern(template, "SourceNames"), value)) is ok
+
+
+@pytest.mark.parametrize("value, ok", [("", True), ("raw/", True), ("a/b/", True), ("raw", False), ("/raw/", False)])
+def test_dest_prefix_validation(template, value, ok):
+    assert bool(re.fullmatch(_pattern(template, "DestPrefix"), value)) is ok
+
+
+def test_same_bucket_is_rejected(template):
+    assert "DifferentBuckets" in template["Rules"]
+
+
+def test_sync_role_least_privilege(template):
+    stmts = template["Resources"]["SyncRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    by_action = {json.dumps(s["Action"]): s["Resource"] for s in stmts}
+    assert by_action['"s3:GetObject"'] == {"Fn::Sub": "arn:aws:s3:::${SourceBucket}/sources/*"}
+    assert by_action['["s3:PutObject", "s3:AbortMultipartUpload"]'] == {
+        "Fn::Sub": "arn:aws:s3:::${DestBucket}/${DestPrefix}sources/*"}
+
+
+def test_sync_concurrency_is_limited_by_default(template):
+    assert template["Parameters"]["SyncMaxConcurrency"]["Default"] > 0
+    assert "ReservedConcurrentExecutions" in template["Resources"]["SyncFunction"]["Properties"]
+
+
+def test_deployment_file_matches_template(template):
+    dep = yaml.safe_load((ROOT / "deployment" / "dev.yaml").read_text(encoding="utf-8"))
+    assert set(dep["parameters"]) <= set(template["Parameters"])
+    missing = {k for k, v in template["Parameters"].items() if "Default" not in v} - set(dep["parameters"])
+    assert not missing
+
+
+SENSITIVE = [
+    r"arn:aws:[a-z0-9-]+:[a-z0-9-]*:\d{12}",   # ARN with an account id
+    r"(?<!\d)\d{12}(?!\d)",                     # bare account id
+    r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}",       # access keys
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+]
+
+
+@pytest.mark.parametrize("path", sorted((ROOT / "bucket-policies").glob("*.json")) + [ROOT / "deployment" / "dev.yaml"],
+                         ids=lambda p: p.name)
+def test_committed_config_has_no_account_ids_or_keys(path):
+    text = path.read_text(encoding="utf-8")
+    for pat in SENSITIVE:
+        assert not re.search(pat, text), f"{path.name} matches {pat}"
+    assert not re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[a-z]{2,}", text), "email address committed"
+
+
+@pytest.mark.parametrize("name", ["prd-bucket-policy.json", "dev-bucket-policy.json"])
+def test_bucket_policies_use_role_placeholder(name):
+    policy = json.loads((ROOT / "bucket-policies" / name).read_text())
+    principals = [s["Principal"] for s in policy["Statement"] if s["Effect"] == "Allow"]
+    assert principals and all(p == {"AWS": "<SYNC_ROLE_ARN>"} for p in principals)
+    assert any(s["Sid"] == "DenyInsecureTransport" for s in policy["Statement"])
