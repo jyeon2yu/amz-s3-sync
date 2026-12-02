@@ -91,6 +91,8 @@ sales_kor/261201: 12개
 - 삭제: `aws cloudformation delete-stack --stack-name amzn-s3-prd-to-dev-sync` (버킷과 데이터는 유지)
 
 ## 주의사항
+0. **파라미터 입력 형식**: `SourceNames`에는 이름만 넣습니다 (`sales_kor`, 여러 개면 `sales_hybris,sales_kor`). `sources/sales_kor/`처럼 경로를 넣으면 배포 단계에서 거부됩니다. `DestPrefix`는 비우거나 `raw/`처럼 `/`로 끝나야 합니다.
+0. **`template.yaml`은 영문(ASCII)만 사용합니다.** 업로드 과정에서 한글이 `??`로 깨지는 것을 막기 위해서입니다. 메일 문구(폴더/파일/원인/성공/실패/개)는 코드에 유니코드 이스케이프(`\ud3f4\ub354` = 폴더)로 들어 있고, 메일과 로그에는 한글로 표시됩니다. 템플릿을 고칠 때 한글을 직접 넣지 마세요.
 1. 소스 파일 **삭제**는 대상에 반영하지 않습니다 (요구사항: 생성/덮어쓰기만).
 2. 대상 파일에는 원본의 S3 태그가 복사되지 않습니다 (`s3:GetObjectTagging` 권한 불필요).
 3. 버킷이 SSE-KMS 암호화라면 SyncFunction 역할에 KMS 키 권한(`kms:Decrypt`, `kms:GenerateDataKey`)을 추가하세요.
