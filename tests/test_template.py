@@ -91,7 +91,7 @@ SENSITIVE = [
 ]
 
 
-@pytest.mark.parametrize("path", sorted((ROOT / "bucket-policies").glob("*.json")) + [ROOT / "deployment" / "dev.yaml"],
+@pytest.mark.parametrize("path", sorted((ROOT / "policies").glob("*.json")) + [ROOT / "deployment" / "dev.yaml"],
                          ids=lambda p: p.name)
 def test_committed_config_has_no_account_ids_or_keys(path):
     text = path.read_text(encoding="utf-8")
@@ -102,7 +102,7 @@ def test_committed_config_has_no_account_ids_or_keys(path):
 
 @pytest.mark.parametrize("name", ["prd-bucket-policy.json", "dev-bucket-policy.json"])
 def test_bucket_policies_use_role_placeholder(name):
-    policy = json.loads((ROOT / "bucket-policies" / name).read_text())
+    policy = json.loads((ROOT / "policies" / name).read_text())
     principals = [s["Principal"] for s in policy["Statement"] if s["Effect"] == "Allow"]
     assert principals and all(p == {"AWS": "<SYNC_ROLE_ARN>"} for p in principals)
     assert any(s["Sid"] == "DenyInsecureTransport" for s in policy["Statement"])

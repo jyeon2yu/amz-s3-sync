@@ -5,10 +5,10 @@
 #       실제 값은 실행 시점에 AWS에서 읽어 메모리에서만 채우며, 파일로 저장하지 않는다.
 # 안전장치: 버킷에 기존 정책이 있으면 덮어쓰지 않고 중단. 적용 전 내용을 보여 주고 yes를 받는다.
 #
-# 사용법: ./apply-bucket-policies.sh                    (기본 스택: amzn-s3-prd-to-dev-sync)
-#         STACK=<스택이름> ./apply-bucket-policies.sh
+# 사용법: ./scripts/apply-bucket-policies.sh                    (기본 스택: amzn-s3-prd-to-dev-sync)
+#         STACK=<스택이름> ./scripts/apply-bucket-policies.sh
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/../policies"
 
 STACK="${STACK:-amzn-s3-prd-to-dev-sync}"
 

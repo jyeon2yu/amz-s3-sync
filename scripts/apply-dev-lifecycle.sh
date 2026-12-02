@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # dev 버킷에 수명 주기 규칙 적용: sources/ 아래 파일을 복사된 날부터 90일 뒤 파기.
 # 안전장치: 버킷에 기존 수명 주기 규칙이 있으면 덮어쓰지 않고 중단. 적용 전 내용 확인 후 yes 입력 필요.
-# 사용법: ./apply-dev-lifecycle.sh
-#         PREFIX=raw/sources/ ./apply-dev-lifecycle.sh   # 스택의 DestPrefix를 쓰는 경우 (DestPrefix + sources/)
+# 사용법: ./scripts/apply-dev-lifecycle.sh
+#         PREFIX=raw/sources/ ./scripts/apply-dev-lifecycle.sh   # 스택의 DestPrefix를 쓰는 경우 (DestPrefix + sources/)
 set -euo pipefail
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/../policies"
 
 BUCKET="${DST_BUCKET:-amzn-s3-dev-source}"
 PREFIX="${PREFIX:-sources/}"

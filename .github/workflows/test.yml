@@ -29,6 +29,6 @@ jobs:
       - name: Install test dependencies
         run: pip install -r requirements-dev.txt
       - name: Lint CloudFormation templates
-        run: cfn-lint template.yaml test/test-file-generator.yaml
+        run: cfn-lint template.yaml tools/test-file-generator.yaml
       - name: Run tests
         run: pytest

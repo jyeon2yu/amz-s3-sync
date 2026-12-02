@@ -1,4 +1,4 @@
-# --- 비밀정보: 절대 커밋 금지 ---
+# --- Secrets: never commit ---
 .env
 .env.*
 *.pem
@@ -10,19 +10,18 @@ credentials
 *credentials*.json
 *.tfvars
 samconfig.toml
-# 배포 파라미터 파일 (이메일 등 환경별 값)
 parameters*.json
 params*.json
 
-# --- 빌드/OS 산출물 ---
+# Policies with real ARNs / account IDs filled in (the repo keeps placeholder versions only)
+*.rendered.json
+*-filled.json
+policies/*.local.json
+
+# --- Build / OS / test artifacts ---
 *.zip
 __pycache__/
 *.pyc
+.pytest_cache/
 .DS_Store
 Thumbs.db
-
-# 실제 ARN/계정 ID가 채워진 정책 파일은 커밋 금지 (저장소에는 자리표시자 버전만)
-*.rendered.json
-*-filled.json
-bucket-policies/*.local.json
-.pytest_cache/
