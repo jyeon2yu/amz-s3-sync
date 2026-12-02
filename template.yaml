@@ -255,8 +255,9 @@ Resources:
       # - digest(): every 15 min, if anything failed in the previous 15-min window (ends 2 min
       #   before the run for log ingestion lag): one mail. No file names. Body:
       #     "<total> of which <M> failed" / "* send time : HH:MM~HH:MM KST" / "* error types : Code n, ..."
-      # - report(): 08:00 KST mail "total N, X succeeded / M failed" + copied files per
-      #   source/folder (max MAX_ROWS rows). No file names. Body capped at 200 KB (SNS: 256 KB).
+      # - report(): 08:00 KST mail. Body: "<total> of which <X> ok / <M> failed" /
+      #   "* period : MM-DD HH:MM ~ MM-DD HH:MM KST" / "* error types : Code n, ..." (or "none").
+      #   No file names. publish() caps the body at 200 KB (SNS: 256 KB).
       # - Template is ASCII-only; Korean text is unicode escapes:
       #   FAIL_FMT = "<total> of which <M> failed", REPORT_FMT = "<total> of which <X> ok / <M> failed"
       Code:
@@ -270,9 +271,8 @@ Resources:
           KST = timezone(timedelta(hours=9))
           FAIL_FMT = "\ucd1d %d\uac74 \uc911 %d\uac74 \uc2e4\ud328\n\n* \uc804\uc1a1 \uc2dc\uac04 : %s\n* \uc5d0\ub7ec \uc720\ud615 : %s"
           ERR_ITEM = "%s %d\uac74"
-          REPORT_FMT = "\ucd1d %d\uac74 \uc911 %d\uac74 \uc131\uacf5 / %d\uac74 \uc2e4\ud328"
-          UNIT, MORE = "\uac1c", "\uc678"
-          MAX_ROWS = 300
+          REPORT_FMT = "\ucd1d %d\uac74 \uc911 %d\uac74 \uc131\uacf5 / %d\uac74 \uc2e4\ud328\n\n* \uae30\uac04 : %s\n* \uc5d0\ub7ec \uc720\ud615 : %s"
+          NONE = "\uc5c6\uc74c"
           COPIED = 'filter status="copied" | stats count(*) as n'
           FAILED = 'filter status="failed" | stats count(*) as n by error'
 
@@ -309,25 +309,20 @@ Resources:
               if not ng:
                   return
               span = "%s~%s KST" % (start.astimezone(KST).strftime("%H:%M"), end.astimezone(KST).strftime("%H:%M"))
-              errs = ", ".join(ERR_ITEM % (r["error"], int(r["n"]))
-                               for r in sorted(errs, key=lambda r: (-int(r["n"]), r["error"])))
-              publish("[S3 Sync] FAILED %d/%d" % (ng, ok + ng), FAIL_FMT % (ok + ng, ng, span, errs))
+              publish("[S3 Sync] FAILED %d/%d" % (ng, ok + ng), FAIL_FMT % (ok + ng, ng, span, err_text(errs)))
+
+
+          def err_text(errs):
+              return ", ".join(ERR_ITEM % (r["error"], int(r["n"]))
+                               for r in sorted(errs, key=lambda r: (-int(r["n"]), r["error"]))) or NONE
 
 
           def report():
               end = datetime.now(KST)
               start = end - timedelta(days=1)
-              ok, ng, _ = counts(start, end)
-              rows = query(E["SYNC_LOG_GROUP"], start, end,
-                           'filter status="copied" | stats count(*) as files by source, folder')
-              rows.sort(key=lambda r: (r["source"], r["folder"]))
-              lines = ["%s ~ %s KST" % (start.strftime("%m-%d %H:%M"), end.strftime("%m-%d %H:%M")),
-                       REPORT_FMT % (ok + ng, ok, ng), ""]
-              lines += ["%s/%s: %s%s" % (r["source"], r["folder"], r["files"], UNIT) for r in rows[:MAX_ROWS]]
-              if len(rows) > MAX_ROWS:
-                  lines.append("... %s %d" % (MORE, len(rows) - MAX_ROWS))
-              publish("[S3 Sync] Daily report %s - OK %d/%d, FAILED %d"
-                      % (end.strftime("%Y-%m-%d"), ok, ok + ng, ng), "\n".join(lines))
+              ok, ng, errs = counts(start, end)
+              span = "%s ~ %s KST" % (start.strftime("%m-%d %H:%M"), end.strftime("%m-%d %H:%M"))
+              publish("[S3 Sync] Daily report", REPORT_FMT % (ok + ng, ok, ng, span, err_text(errs)))
 
 
           def query(group, start, end, q):

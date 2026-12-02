@@ -18,7 +18,7 @@ S3 (amzn-s3-prd-source) ──Object Created──▶ EventBridge ──▶ Sync
 | 15GB 이상 / 다수 파일 | S3 서버 사이드 복사, 1GB 초과 파일은 multipart copy. 파일마다 Lambda가 병렬 실행 |
 | 실패 알림 | 15분마다 그 사이 실패가 있으면 메일 1통: `총 N건 중 M건 실패` + 전송 시간 + 에러 유형별 건수 (파일명 없음). 실패가 없으면 메일 없음 |
 | 감시 알람 | 알림 Lambda 오류, 받는 사람 동기화 오류, 실패 이벤트 전달 실패 시 CloudWatch 알람 메일 |
-| 일일 리포트 | 매일 08:00 KST, 지난 24시간 `총 N건 중 X건 성공 / M건 실패` + 소스/폴더별 복사 건수 |
+| 일일 리포트 | 매일 08:00 KST, 지난 24시간 `총 N건 중 X건 성공 / M건 실패` + 기간 + 에러 유형별 건수 |
 | 과거 데이터 | `backfill.sh` 로 2023-10-01 ~ 오늘 일괄 복사 (날짜 이름 폴더만 기간 필터, 그 외 폴더는 전부) |
 | 비용 | 상시 서버·DB 없음. 리포트는 CloudWatch 로그를 집계(Logs Insights), 메일은 SNS |
 
@@ -116,18 +116,22 @@ START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_hybris   # 기
   filter status="failed" | fields @timestamp, key, error, msg | sort @timestamp desc
   ```
 
-**일일 리포트** (제목: `[S3 Sync] Daily report 2026-12-03 - OK 110/111, FAILED 1`)
+**일일 리포트** (매일 08:00 KST)
 ```
-12-02 08:00 ~ 12-03 08:00 KST
+제목: [S3 Sync] Daily report
+
 총 111건 중 110건 성공 / 1건 실패
 
-sales_hybris/20261201: 2개
-sales_hybris/20261202: 96개
-sales_kor/261201: 12개
+* 기간 : 12-02 08:00 ~ 12-03 08:00 KST
+* 에러 유형 : AccessDenied 1건
 ```
+- 실패가 없는 날은 `* 에러 유형 : 없음`으로 표시됩니다.
+- 소스/폴더별 건수는 메일에 넣지 않습니다. 필요하면 Logs Insights에서 `/aws/lambda/<스택>` 로그 그룹에 다음 쿼리로 확인합니다:
+  ```
+  filter status="copied" | stats count(*) as files by source, folder | sort source, folder
+  ```
 - 같은 파일이 하루에 여러 번 덮어써지면 복사 횟수만큼 집계됩니다.
 - 처리 건이 0개여도 메일이 발송됩니다 (`성공 0 / 실패 0`, 파이프라인이 멈춘 것을 알아차릴 수 있도록).
-- 폴더 줄은 최대 300개까지 표시하고 나머지는 `... 외 N`으로 줄입니다 (SNS 메시지 한도 256KB). 소스 바로 아래 파일은 `sales_kor/(root)` 한 줄로 묶입니다.
 
 **감시 알람** (CloudWatch 알람, 같은 수신자에게 영문 메일)
 
