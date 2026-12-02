@@ -22,10 +22,10 @@ Parameters:
     ConstraintDescription: "Use * for all sources, or names only, comma separated, no slashes or spaces (e.g. sales_hybris,sales_kor). Not sources/sales_kor/."
   SyncMaxConcurrency:
     Type: Number
-    Default: 20
+    Default: 0
     MinValue: 0
     MaxValue: 1000
-    Description: "Max concurrent copy Lambdas (reserved concurrency). Protects other Lambdas in this account from a burst. 0 = no limit (not recommended)."
+    Description: "Reserved concurrency for the copy Lambda (protects other Lambdas from a burst). 0 = not reserved. Use e.g. 20 only after the account Lambda concurrency limit is raised to 1000; with a limit of 10 any value > 0 fails the deploy."
 
 Rules:
   # Same bucket would make every copy trigger another copy (infinite loop)

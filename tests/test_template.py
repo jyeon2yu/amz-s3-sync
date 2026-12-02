@@ -52,9 +52,11 @@ def test_sync_role_least_privilege(template):
         "Fn::Sub": "arn:aws:s3:::${DestBucket}/${DestPrefix}sources/*"}
 
 
-def test_sync_concurrency_can_be_limited(template):
-    assert template["Parameters"]["SyncMaxConcurrency"]["Default"] > 0
-    assert "ReservedConcurrentExecutions" in template["Resources"]["SyncFunction"]["Properties"]
+def test_sync_concurrency_default_does_not_reserve(template):
+    """Reserving concurrency fails the deploy on accounts limited to 10 (it happened); default must be 0."""
+    assert template["Parameters"]["SyncMaxConcurrency"]["Default"] == 0
+    assert template["Conditions"]["LimitSyncConcurrency"] == {"Fn::Not": [{"Fn::Equals": [{"Fn::Ref": "SyncMaxConcurrency"}, 0]}]}
+    assert "ReservedConcurrentExecutions" in template["Resources"]["SyncFunction"]["Properties"]  # still available
 
 
 EXPECTED_RESOURCES = {

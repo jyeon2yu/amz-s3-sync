@@ -253,6 +253,6 @@ GitHub Actions(`.github/workflows/test.yml`)가 `main` push와 PR마다 위 검�
 - 메일 받을 사람은 SNS 콘솔의 이메일 구독으로만 관리하며, 템플릿과 `deployment/dev.yaml`에는 이메일이 없습니다. 파라미터 파일(`parameters*.json`)과 `.env`, 키 파일은 `.gitignore`로 커밋이 차단되어 있습니다.
 - 템플릿의 IAM 권한은 최소 권한입니다: 소스는 `sources/*` 읽기(`s3:GetObject`)와 목록 조회(`s3:ListBucket`, 404 판별용), 대상은 `<DestPrefix>sources/*` 쓰기(`s3:PutObject`)만 허용합니다.
 - `SourceBucket`과 `DestBucket`을 같게 지정하면 무한 복사가 되므로 배포 단계에서 거부됩니다.
-- 복사 Lambda의 동시 실행 상한은 `SyncMaxConcurrency`로 정합니다 (같은 계정의 다른 Lambda가 대량 업로드 때문에 실행되지 못하는 것을 방지, 초과분은 최대 6시간 대기 후 처리). **`deployment/dev.yaml`은 현재 `0`(제한 없음)** 입니다. 계정 한도를 `aws lambda get-account-settings --query AccountLimit.ConcurrentExecutions`로 확인해 1000이면 `20`으로 바꿔 push하세요. 한도가 10인 계정에서 20을 예약하면 배포가 실패합니다.
+- 복사 Lambda의 동시 실행 예약은 `SyncMaxConcurrency`로 정합니다. **기본값은 `0`(예약 안 함)** 입니다. 계정의 Lambda 동시 실행 한도가 10이면 0보다 큰 값을 넣는 순간 배포가 실패합니다. 이 경우 복사 Lambda가 계정 동시 실행을 모두 쓸 수 있으므로, Service Quotas → AWS Lambda → **Concurrent executions** 를 1000으로 상향 요청한 뒤 `20` 정도로 설정하는 것을 권장합니다 (확인: `aws lambda get-account-settings --query AccountLimit.ConcurrentExecutions`).
 - GitHub 저장소 설정 → *Code security* 에서 **Secret scanning** 과 **Push protection** 이 켜져 있는지 확인하세요. 키가 포함된 커밋의 push를 GitHub이 차단합니다.
 - Git sync를 쓰면 `main`에 push하는 사람이 곧 AWS에 배포하는 사람입니다. GitHub 저장소 Settings → Branches에서 `main` 브랜치 보호 규칙(직접 push 제한, PR 리뷰 필수)을 설정하세요.
