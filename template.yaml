@@ -73,7 +73,7 @@ Resources:
                       ExtraArgs=extra, Config=CFG)
               # 일일 리포트가 집계하는 로그 (JSON 한 줄)
               print(json.dumps({"status": "copied", "source": m.group(1), "folder": m.group(2),
-                                "key": key, "size": size}))
+                                "key": key, "size": size}, ensure_ascii=False))  # 한글 그대로 기록
 
 
           def handler(event, context):
@@ -207,7 +207,7 @@ Resources:
               m = re.search(r"\((\w+)\)", msg)  # 예: An error occurred (AccessDenied) ...
               code = m.group(1) if m else "Timeout" if "timed out" in msg else "Error"
               folder, name = key.rsplit("/", 1)
-              print(json.dumps({"status": "failed", "key": key, "error": code}))
+              print(json.dumps({"status": "failed", "key": key, "error": code}, ensure_ascii=False))
               publish("[S3 Sync] FAILED %s: %s" % (code, key),
                       "폴더: %s/\n파일: %s\n원인: %s" % (folder, name, msg))
 
@@ -243,9 +243,14 @@ Resources:
 
 
           def publish(subject, body):
-              # SNS 제목: ASCII, 100자 이내
-              sns.publish(TopicArn=E["TOPIC_ARN"], Message=body,
-                          Subject=subject.encode("ascii", "replace").decode()[:100])
+              # 제목/본문 UTF-8(한글) 그대로 전송. 제목은 줄바꿈 없이 100자 미만
+              subject = " ".join(subject.split())[:99]
+              try:
+                  sns.publish(TopicArn=E["TOPIC_ARN"], Subject=subject, Message=body)
+              except sns.exceptions.InvalidParameterException:
+                  # 제목이 거부되면 영문으로 대체 (한글 원문은 본문에 그대로 있음)
+                  sns.publish(TopicArn=E["TOPIC_ARN"], Message=body,
+                              Subject=subject.encode("ascii", "replace").decode())
 
   NotifyLogGroup:
     Type: AWS::Logs::LogGroup

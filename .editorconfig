@@ -1,0 +1,7 @@
+# 편집기 공통 설정: 한글 깨짐(CP949 저장) 방지
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true

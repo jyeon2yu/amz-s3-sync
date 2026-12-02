@@ -1,0 +1,6 @@
+# 모든 텍스트 파일을 LF로 저장 (Windows에서 clone해도 CRLF로 바뀌지 않음)
+* text=auto eol=lf
+*.sh   text eol=lf
+*.yaml text eol=lf
+*.md   text eol=lf
+*.json text eol=lf
