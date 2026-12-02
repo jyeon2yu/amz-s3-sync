@@ -17,7 +17,7 @@ Parameters:
   SourceNames:
     Type: String
     Default: "*"
-    Description: "* = every source under sources/ (new sources are picked up automatically). Or limit to names, comma separated (e.g. sales_hybris,sales_kor). Copies sources/{name}/{any folder}/data/**."
+    Description: "* = every source under sources/ (new sources are picked up automatically). Or limit to names, comma separated (e.g. sales_hybris,sales_kor). Copies every file under sources/{name}/ (any depth)."
     AllowedPattern: "^\\*$|^[^/,*\\s]+(,[^/,*\\s]+)*$"
     ConstraintDescription: "Use * for all sources, or names only, comma separated, no slashes or spaces (e.g. sales_hybris,sales_kor). Not sources/sales_kor/."
   NotifyEmail:
@@ -63,8 +63,9 @@ Resources:
           NAMES = [n.strip().strip("/") for n in os.environ["SOURCE_NAMES"].split(",") if n.strip()]
           # "*" = every source under sources/, otherwise only the listed names
           NAME_RE = "[^/]+" if NAMES == ["*"] else "|".join(map(re.escape, NAMES))
-          # Target: every file under sources/{name}/{any folder}/data/
-          TARGET = re.compile(r"^sources/(%s)/([^/]+)/data/.*[^/]$" % NAME_RE)
+          # Target: every file under sources/{name}/ at any depth.
+          # Group 2 = first folder (or file) name under the source, used by the daily report.
+          TARGET = re.compile(r"^sources/(%s)/([^/]+)(?:/.*[^/])?$" % NAME_RE)
           # <=1GB: single CopyObject / >1GB: parallel 256MB multipart copy (supports >5GB)
           CFG = TransferConfig(multipart_threshold=1 << 30,
                                multipart_chunksize=256 << 20, max_concurrency=10)

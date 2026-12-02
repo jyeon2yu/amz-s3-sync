@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # 일괄 복사 (최초 적재 / 실패 건 복구용)
-#   sources/{이름}/{폴더}/data/ 하위 파일을 복사한다.
+#   sources/{이름}/ 하위의 모든 파일을 복사한다 (깊이 제한 없음).
 #   - 폴더 이름이 날짜면 START_DATE ~ END_DATE 기간 안의 폴더만 복사
 #       yyyymmdd(8자리) 그대로, yymmdd(6자리)는 20yymmdd로 해석
-#   - 날짜가 아닌 이름의 폴더는 모두 복사
+#   - 날짜가 아닌 이름의 폴더, sources/{이름}/ 바로 아래 파일은 모두 복사
 #   aws s3 sync는 크기/수정시각이 다른 파일만 복사하므로 반복 실행해도 안전하다.
 #
 # 사용법:
@@ -43,11 +43,16 @@ for name in "$@"; do
         }')
 
   count=$(printf '%s' "$folders" | grep -c . || true)
-  echo "=== $NAME: 기간 $START_DATE ~ $END_DATE (날짜 폴더), 대상 폴더 ${count}개 ==="
+  echo "=== $NAME: 기간 $START_DATE ~ $END_DATE (날짜 폴더), 대상 폴더 ${count}개 + 바로 아래 파일 ==="
+
+  # sources/{이름}/ 바로 아래 파일 (하위 폴더 제외)
+  p="sources/$NAME/"
+  aws s3 sync "s3://$SRC/$p" "s3://$DST/$DST_PREFIX$p" --exclude "*/*" --only-show-errors $DRY \
+    && echo "  ok   $p (files)" || { echo "  FAIL $p (files)" >&2; exit 1; }
   [ "$count" -gt 0 ] || continue
 
   printf '%s\n' "$folders" | tr '\n' '\0' | xargs -0 -P "$PARALLEL" -I{} sh -c '
-    p="sources/$NAME/$1/data/"
+    p="sources/$NAME/$1/"
     aws s3 sync "s3://$SRC/$p" "s3://$DST/$DST_PREFIX$p" --only-show-errors $DRY \
       && echo "  ok   $p" || { echo "  FAIL $p" >&2; exit 1; }
   ' _ {}
