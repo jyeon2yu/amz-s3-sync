@@ -7,7 +7,8 @@
 #   aws s3 sync는 크기/수정시각이 다른 파일만 복사하므로 반복 실행해도 안전하다.
 #
 # 사용법:
-#   ./backfill.sh sales_hybris [sales_kor ...]
+#   ./backfill.sh                                  # sources/ 아래 모든 소스
+#   ./backfill.sh sales_hybris [sales_kor ...]     # 지정한 소스만
 #   START_DATE=20240101 END_DATE=20240131 ./backfill.sh sales_hybris   # 기간 변경 (yyyymmdd)
 #   DRY_RUN=1 ./backfill.sh sales_hybris                              # 복사 없이 대상만 확인
 set -euo pipefail
@@ -20,7 +21,13 @@ START_DATE="${START_DATE:-20231001}"
 END_DATE="${END_DATE:-$(TZ=Asia/Seoul date +%Y%m%d)}"   # 기본: 오늘(KST)
 PARALLEL="${PARALLEL:-8}"                              # 동시에 복사할 폴더 수
 
-[ $# -gt 0 ] || { echo "usage: $0 <source_name> [source_name...]"; exit 1; }
+# 소스 이름을 안 주면 sources/ 아래 폴더를 모두 대상으로 한다
+if [ $# -eq 0 ]; then
+  names=$(aws s3 ls "s3://$SRC/sources/" | awk '/^ *PRE / { d = $0; sub(/^ *PRE /, "", d); sub(/\/$/, "", d); print d }')
+  [ -n "$names" ] || { echo "s3://$SRC/sources/ 아래에 소스 폴더가 없습니다"; exit 1; }
+  echo "대상 소스: $(printf '%s' "$names" | tr '\n' ' ')"
+  while IFS= read -r n; do set -- "$@" "$n"; done <<< "$names"
+fi
 
 for name in "$@"; do
   export NAME="${name%/}"

@@ -13,7 +13,7 @@ S3 (amzn-s3-prd-source) ──Object Created──▶ EventBridge ──▶ Sync
 | 요구사항 | 처리 방식 |
 |---|---|
 | 변경 시 복사 | S3 `Object Created` 이벤트 → 신규 생성과 덮어쓰기 모두 감지 |
-| 복사 대상 경로 | `sources/{이름}/{폴더}/data/` 하위의 모든 파일 (하위 폴더 포함, `{폴더}` 이름 제한 없음). `{이름}` 목록은 `SourceNames` 파라미터 |
+| 복사 대상 경로 | `sources/{이름}/{폴더}/data/` 하위의 모든 파일 (하위 폴더 포함, `{폴더}` 이름 제한 없음). `{이름}`은 기본값 `*`로 `sources/` 아래 모든 소스 (새 소스 자동 포함). 일부만 복사하려면 `SourceNames`에 이름 지정 |
 | 과거 파일 덮어쓰기 | 대상에도 같은 경로로 덮어씀. 이벤트의 ETag와 일치할 때만 복사해 구버전이 최신을 덮는 문제 방지 |
 | 15GB 이상 / 다수 파일 | S3 서버 사이드 복사, 1GB 초과 파일은 multipart copy. 파일마다 Lambda가 병렬 실행 |
 | 실패 알림 | 재시도 후 최종 실패 시 즉시 메일: 폴더, 파일, 원인 |
@@ -35,7 +35,6 @@ aws cloudformation deploy \
   --stack-name amzn-s3-prd-to-dev-sync \
   --capabilities CAPABILITY_IAM \
   --parameter-overrides \
-      SourceNames="sales_hybris" \
       NotifyEmail="you@example.com"
 ```
 콘솔을 쓰려면 CloudFormation → 스택 생성 → `template.yaml` 업로드 → 파라미터 입력.
@@ -46,8 +45,9 @@ aws cloudformation deploy \
 
 ### 4. 과거 데이터 일괄 복사 (2023-10-01 ~ 오늘)
 ```bash
-./scripts/backfill.sh sales_hybris                     # 기본: 20231001 ~ 오늘(KST)
-DRY_RUN=1 ./scripts/backfill.sh sales_hybris           # 복사 없이 대상만 확인
+./scripts/backfill.sh                                  # sources/ 아래 모든 소스, 20231001 ~ 오늘(KST)
+./scripts/backfill.sh sales_kor                        # 특정 소스만
+DRY_RUN=1 ./scripts/backfill.sh                        # 복사 없이 대상만 확인
 START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_hybris   # 기간 지정
 ```
 - 폴더 이름이 날짜(`yyyymmdd` 8자리 또는 `yymmdd` 6자리)면 `START_DATE`~`END_DATE` 기간 안의 폴더만, 날짜가 아닌 이름의 폴더는 모두 복사합니다. 6자리는 `20yymmdd`로 해석합니다.
@@ -80,8 +80,9 @@ sales_kor/261201: 12개
 - SNS 제약으로 메일 제목은 영문, 본문은 한글입니다.
 
 ## 소스 추가/삭제
-같은 `deploy` 명령을 `SourceNames`만 바꿔서 다시 실행 (예: `SourceNames="sales_hybris,sales_pos"`). 콘솔이면 스택 업데이트 → 파라미터 변경.
-새로 추가한 소스의 과거 파일은 `backfill.sh <이름>`으로 복사.
+- **기본(`SourceNames=*`)**: `sources/` 아래에 새 소스 폴더(예: `sources/sales_pos/`)가 생기면 **설정 변경 없이 자동으로 복사**됩니다. 소스 폴더가 없어지면 복사할 파일도 없으므로 할 일이 없습니다.
+- **일부 소스만 복사해야 할 때**: 스택 업데이트 → 현재 템플릿 사용 → `SourceNames`에 이름 지정 (예: `sales_hybris,sales_kor`). 다시 전체로 돌리려면 `*`.
+- 자동 복사는 이벤트가 생긴 파일(신규/덮어쓰기)만 대상입니다. 배포 전부터 있던 파일이나, 목록에 나중에 추가한 소스의 기존 파일은 `backfill.sh` (또는 `backfill.sh <이름>`)으로 복사하세요.
 
 ## 운영
 - 복사 로그: CloudWatch `/aws/lambda/amzn-s3-prd-to-dev-sync`
@@ -91,7 +92,7 @@ sales_kor/261201: 12개
 - 삭제: `aws cloudformation delete-stack --stack-name amzn-s3-prd-to-dev-sync` (버킷과 데이터는 유지)
 
 ## 주의사항
-0. **파라미터 입력 형식**: `SourceNames`에는 이름만 넣습니다 (`sales_kor`, 여러 개면 `sales_hybris,sales_kor`). `sources/sales_kor/`처럼 경로를 넣으면 배포 단계에서 거부됩니다. `DestPrefix`는 비우거나 `raw/`처럼 `/`로 끝나야 합니다.
+0. **파라미터 입력 형식**: `SourceNames`는 `*`(전체, 기본값) 또는 이름만 넣습니다 (`sales_kor`, 여러 개면 `sales_hybris,sales_kor`). `sources/sales_kor/`처럼 경로를 넣으면 배포 단계에서 거부됩니다. `DestPrefix`는 비우거나 `raw/`처럼 `/`로 끝나야 합니다.
 0. **`template.yaml`은 영문(ASCII)만 사용합니다.** 업로드 과정에서 한글이 `??`로 깨지는 것을 막기 위해서입니다. 메일 문구(폴더/파일/원인/성공/실패/개)는 코드에 유니코드 이스케이프(`\ud3f4\ub354` = 폴더)로 들어 있고, 메일과 로그에는 한글로 표시됩니다. 템플릿을 고칠 때 한글을 직접 넣지 마세요.
 1. 소스 파일 **삭제**는 대상에 반영하지 않습니다 (요구사항: 생성/덮어쓰기만).
 2. 대상 파일에는 원본의 S3 태그가 복사되지 않습니다 (`s3:GetObjectTagging` 권한 불필요).
