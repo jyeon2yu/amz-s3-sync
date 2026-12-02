@@ -25,6 +25,12 @@ Parameters:
     Description: Email address for failure alerts and the daily report
     AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
     ConstraintDescription: Must be a valid email address.
+  Environment:
+    Type: String
+    Default: dev
+    Description: Environment tag value for cost allocation (e.g. dev, prd)
+    AllowedPattern: "^[a-z0-9-]{1,32}$"
+    ConstraintDescription: Lowercase letters, digits and - only (max 32).
 
 Resources:
   # =====================================================================
@@ -34,6 +40,11 @@ Resources:
     Type: AWS::Lambda::Function
     DependsOn: SyncLogGroup
     Properties:
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: sync }
+        - { Key: ManagedBy, Value: cloudformation }
       FunctionName: !Ref AWS::StackName
       Runtime: python3.12
       Handler: index.handler
@@ -109,12 +120,22 @@ Resources:
   SyncLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: sync }
+        - { Key: ManagedBy, Value: cloudformation }
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}
       RetentionInDays: 14   # keep costs low (report reads the last 24h only)
 
   SyncRole:
     Type: AWS::IAM::Role
     Properties:
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: sync }
+        - { Key: ManagedBy, Value: cloudformation }
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -153,6 +174,11 @@ Resources:
   ObjectCreatedRule:
     Type: AWS::Events::Rule
     Properties:
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: sync }
+        - { Key: ManagedBy, Value: cloudformation }
       EventPattern:
         source: [aws.s3]
         detail-type: [Object Created]   # new objects and overwrites
@@ -179,6 +205,11 @@ Resources:
   NotifyFunction:
     Type: AWS::Lambda::Function
     Properties:
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: notify }
+        - { Key: ManagedBy, Value: cloudformation }
       FunctionName: !Sub ${AWS::StackName}-notify
       Runtime: python3.12
       Handler: index.handler
@@ -272,12 +303,22 @@ Resources:
   NotifyLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: notify }
+        - { Key: ManagedBy, Value: cloudformation }
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}-notify
       RetentionInDays: 14
 
   NotifyRole:
     Type: AWS::IAM::Role
     Properties:
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: notify }
+        - { Key: ManagedBy, Value: cloudformation }
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -305,6 +346,11 @@ Resources:
   NotifyTopic:
     Type: AWS::SNS::Topic
     Properties:
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: notify }
+        - { Key: ManagedBy, Value: cloudformation }
       TopicName: !Sub ${AWS::StackName}-notify
       Subscription:
         - Protocol: email
@@ -314,6 +360,11 @@ Resources:
   DailyReportRule:
     Type: AWS::Events::Rule
     Properties:
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: Component, Value: notify }
+        - { Key: ManagedBy, Value: cloudformation }
       ScheduleExpression: cron(0 23 * * ? *)
       Targets:
         - Id: daily-report
@@ -328,6 +379,24 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt DailyReportRule.Arn
 
+  # One console view of every resource in this project (Resource Groups, free)
+  ProjectResourceGroup:
+    Type: AWS::ResourceGroups::Group
+    Properties:
+      Name: !Ref AWS::StackName
+      Description: S3 prd to dev sync resources grouped by the Project tag
+      ResourceQuery:
+        Type: TAG_FILTERS_1_0
+        Query:
+          ResourceTypeFilters: [AWS::AllSupported]
+          TagFilters:
+            - Key: Project
+              Values: [!Ref AWS::StackName]
+      Tags:
+        - { Key: Project, Value: !Ref AWS::StackName }
+        - { Key: Environment, Value: !Ref Environment }
+        - { Key: ManagedBy, Value: cloudformation }
+
 Outputs:
   SyncFunctionName:
     Value: !Ref SyncFunction
@@ -335,3 +404,5 @@ Outputs:
     Value: !Ref NotifyFunction
   NotifyTopicArn:
     Value: !Ref NotifyTopic
+  ResourceGroupName:
+    Value: !Ref ProjectResourceGroup

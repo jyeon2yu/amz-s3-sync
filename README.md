@@ -84,6 +84,28 @@ sales_kor/261201: 12개
 - **일부 소스만 복사해야 할 때**: 스택 업데이트 → 현재 템플릿 사용 → `SourceNames`에 이름 지정 (예: `sales_hybris,sales_kor`). 다시 전체로 돌리려면 `*`.
 - 자동 복사는 이벤트가 생긴 파일(신규/덮어쓰기)만 대상입니다. 배포 전부터 있던 파일이나, 목록에 나중에 추가한 소스의 기존 파일은 `backfill.sh` (또는 `backfill.sh <이름>`)으로 복사하세요.
 
+## 비용 확인 및 모니터링 (태그)
+스택의 모든 리소스(Lambda, IAM 역할, 로그 그룹, SNS 토픽, EventBridge 규칙)에 아래 태그가 자동으로 붙습니다.
+
+| 태그 | 값 | 용도 |
+|---|---|---|
+| `Project` | 스택 이름 (`amzn-s3-prd-to-dev-sync`) | 프로젝트 전체 비용 |
+| `Environment` | `Environment` 파라미터 (기본 `dev`) | 환경별 비용 |
+| `Component` | `sync` (복사) / `notify` (알림·리포트) | 기능별 비용 |
+| `ManagedBy` | `cloudformation` | 콘솔에서 직접 수정 금지 표시 |
+
+**비용 확인**
+1. (최초 1회) Billing 콘솔 → **Cost allocation tags(비용 할당 태그)** → `Project`, `Environment`, `Component` 선택 → **Activate(활성화)**.
+   활성화 후 최대 24시간 뒤부터 집계되며, 활성화 이전 비용은 소급되지 않습니다.
+2. Cost Explorer → 필터 `Tag: Project = amzn-s3-prd-to-dev-sync` → 그룹 기준 `Tag: Component`.
+
+**모니터링 (한 화면에서 보기)**
+Resource Groups & Tag Editor 콘솔 → 저장된 리소스 그룹 → `amzn-s3-prd-to-dev-sync`. 이 프로젝트의 리소스가 한 목록에 모입니다.
+
+**태그에 포함되지 않는 비용**
+- 복사로 발생하는 S3 요청·저장 비용은 **버킷** 비용으로 청구됩니다. 버킷은 이 스택 밖에 있으므로 필요하면 버킷에 직접 태그를 붙이세요.
+- 버킷 태그는 **S3 콘솔 → 버킷 → 속성 → 태그 → 편집**에서 추가하세요. CLI의 `put-bucket-tagging`은 기존 태그를 전부 덮어쓰므로 운영 버킷에는 쓰지 마세요.
+
 ## 운영
 - 복사 로그: CloudWatch `/aws/lambda/amzn-s3-prd-to-dev-sync`
 - 알림 로그: CloudWatch `/aws/lambda/amzn-s3-prd-to-dev-sync-notify`
