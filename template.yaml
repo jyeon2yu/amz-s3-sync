@@ -225,23 +225,17 @@ Resources:
           TOPIC_ARN: !Ref NotifyTopic
           SYNC_LOG_GROUP: !Ref SyncLogGroup
           NOTIFY_LOG_GROUP: !Ref NotifyLogGroup
-          PROJECT: !Ref AWS::StackName
-      # Code notes (kept outside ZipFile to stay under the 4096-byte inline limit):
-      # - failure(): mail with folder / file / cause, e.g. "An error occurred (AccessDenied) ..."
-      # - report(): 08:00 KST mail with files per source/folder, failed files and yesterday's
-      #   cost (UTC day) of resources tagged Project=<stack name>, by service, via Cost Explorer
-      #   (us-east-1 endpoint). A cost lookup error is shown in the mail and never blocks it.
-      # - publish(): UTF-8 subject (one line, <100 chars); ASCII retry if SNS rejects it.
-      # - Template is ASCII-only; Korean labels are unicode escapes.
       Code:
         ZipFile: |
+          # (a) Failure mail: folder / file / cause
+          # (b) Daily report at 08:00 KST: files per source/folder + failed files
+          # Template is ASCII-only; Korean mail labels are unicode escapes below.
           import json, os, re, time
           from datetime import datetime, timedelta, timezone
           from urllib.parse import unquote_plus
           import boto3
 
           sns, logs = boto3.client("sns"), boto3.client("logs")
-          ce = boto3.client("ce", region_name="us-east-1")
           E = os.environ
           FOLDER = "\ud3f4\ub354"  # folder
           FILE = "\ud30c\uc77c"  # file
@@ -249,8 +243,6 @@ Resources:
           OK = "\uc131\uacf5"  # success
           NG = "\uc2e4\ud328"  # failed
           UNIT = "\uac1c"  # count unit
-          COST = "\ube44\uc6a9"  # cost
-          EST = "\ucd94\uc815"  # estimated
 
 
           def handler(event, context):
@@ -263,7 +255,7 @@ Resources:
           def failure(e):
               key = unquote_plus(e["requestPayload"]["detail"]["object"]["key"])
               msg = (e.get("responsePayload") or {}).get("errorMessage") or e["requestContext"]["condition"]
-              m = re.search(r"\((\w+)\)", msg)
+              m = re.search(r"\((\w+)\)", msg)  # e.g. An error occurred (AccessDenied) ...
               code = m.group(1) if m else "Timeout" if "timed out" in msg else "Error"
               folder, name = key.rsplit("/", 1)
               print(json.dumps({"status": "failed", "key": key, "error": code}, ensure_ascii=False))
@@ -284,25 +276,8 @@ Resources:
                        "%s %d / %s %d" % (OK, total, NG, len(ng)), ""]
               lines += ["%s/%s: %s%s" % (r["source"], r["folder"], r["files"], UNIT) for r in ok]
               lines += ["%s %s: %s" % (NG, r["error"], r["key"]) for r in ng]
-              lines += [""] + cost()
               publish("[S3 Sync] Daily report %s - OK %d, FAILED %d"
                       % (end.strftime("%Y-%m-%d"), total, len(ng)), "\n".join(lines))
-
-
-          def cost():
-              day = datetime.now(timezone.utc).date()
-              try:
-                  r = ce.get_cost_and_usage(
-                      TimePeriod={"Start": str(day - timedelta(days=1)), "End": str(day)},
-                      Granularity="DAILY", Metrics=["UnblendedCost"],
-                      Filter={"Tags": {"Key": "Project", "Values": [E["PROJECT"]]}},
-                      GroupBy=[{"Type": "DIMENSION", "Key": "SERVICE"}])["ResultsByTime"][0]
-                  g = [(x["Keys"][0], float(x["Metrics"]["UnblendedCost"]["Amount"])) for x in r["Groups"]]
-                  out = ["%s %s UTC: $%.4f%s" % (COST, day - timedelta(days=1), sum(v for _, v in g),
-                                                   " (%s)" % EST if r.get("Estimated") else "")]
-                  return out + ["  %s: $%.4f" % (k, v) for k, v in sorted(g) if v >= 0.00005]
-              except Exception as e:
-                  return ["%s: %s" % (COST, e)]
 
 
           def query(group, start, end, q):
@@ -319,10 +294,12 @@ Resources:
 
 
           def publish(subject, body):
+              # Send UTF-8 subject/body as-is. Subject: one line, under 100 chars
               subject = " ".join(subject.split())[:99]
               try:
                   sns.publish(TopicArn=E["TOPIC_ARN"], Subject=subject, Message=body)
               except sns.exceptions.InvalidParameterException:
+                  # If SNS rejects the subject, retry with ASCII (body keeps the original)
                   sns.publish(TopicArn=E["TOPIC_ARN"], Message=body,
                               Subject=subject.encode("ascii", "replace").decode())
 
@@ -364,9 +341,6 @@ Resources:
                 Resource: [!GetAtt SyncLogGroup.Arn, !GetAtt NotifyLogGroup.Arn]
               - Effect: Allow
                 Action: logs:GetQueryResults
-                Resource: "*"
-              - Effect: Allow   # daily cost in the report (Cost Explorer has no resource-level ARNs)
-                Action: ce:GetCostAndUsage
                 Resource: "*"
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
