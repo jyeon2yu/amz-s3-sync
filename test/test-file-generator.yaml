@@ -1,0 +1,121 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: TEST ONLY - a small Lambda writes a data file to the source bucket every N minutes. Delete the stack to stop.
+
+Parameters:
+  SourceBucket:
+    Type: String
+    Default: amzn-s3-prd-source
+  TestSource:
+    Type: String
+    Default: sales_kor
+    Description: Source folder under sources/. Files go only to sources/{TestSource}/test_*/ so real data is never touched.
+    AllowedPattern: "^[A-Za-z0-9_-]+$"
+  IntervalMinutes:
+    Type: Number
+    Default: 15
+    MinValue: 1
+  FileSizeKB:
+    Type: Number
+    Default: 10
+    MinValue: 1
+    MaxValue: 51200
+    Description: Size of each test file in KB (10240 = 10 MB, max 50 MB).
+
+Resources:
+  GeneratorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref AWS::StackName
+      Runtime: python3.12
+      Handler: index.handler
+      Architectures: [arm64]
+      MemorySize: 256
+      Timeout: 60
+      Role: !GetAtt GeneratorRole.Arn
+      Environment:
+        Variables:
+          BUCKET: !Ref SourceBucket
+          TEST_SOURCE: !Ref TestSource
+          SIZE_KB: !Ref FileSizeKB
+      Code:
+        ZipFile: |
+          # Writes sources/{TEST_SOURCE}/test_{yymmdd}/data/test_{HHMMSS}.csv (KST) of SIZE_KB
+          import os
+          from datetime import datetime, timedelta, timezone
+          import boto3
+
+          s3 = boto3.client("s3")
+
+
+          def handler(event, context):
+              now = datetime.now(timezone(timedelta(hours=9)))
+              key = "sources/%s/test_%s/data/test_%s.csv" % (
+                  os.environ["TEST_SOURCE"], now.strftime("%y%m%d"), now.strftime("%H%M%S"))
+              header = "created_at_kst,request_id,line\n"
+              row = "%s,%s," % (now.isoformat(timespec="seconds"), context.aws_request_id)
+              size = int(os.environ["SIZE_KB"]) * 1024
+              lines, n, i = [header], len(header), 0
+              while n < size:
+                  line = "%s%08d\n" % (row, i)
+                  lines.append(line)
+                  n += len(line)
+                  i += 1
+              body = "".join(lines).encode()[:size]
+              s3.put_object(Bucket=os.environ["BUCKET"], Key=key, Body=body, ContentType="text/csv")
+              print("put s3://%s/%s (%d bytes)" % (os.environ["BUCKET"], key, len(body)))
+              return key
+
+  GeneratorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}
+      RetentionInDays: 3
+
+  # Generator may only PUT objects under sources/{TestSource}/test_* (nothing else in the prd bucket)
+  GeneratorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: put-test-files-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub arn:aws:s3:::${SourceBucket}/sources/${TestSource}/test_*
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt GeneratorLogGroup.Arn
+      Tags:
+        - { Key: Project, Value: amzn-s3-prd-to-dev-sync }
+        - { Key: Component, Value: test-generator }
+
+  ScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: TEST ONLY - run the test file generator
+      ScheduleExpression: !Sub rate(${IntervalMinutes} minutes)
+      State: ENABLED
+      Targets:
+        - Id: generator
+          Arn: !GetAtt GeneratorFunction.Arn
+
+  SchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GeneratorFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScheduleRule.Arn
+
+Outputs:
+  FunctionName:
+    Value: !Ref GeneratorFunction
+  TestPath:
+    Value: !Sub s3://${SourceBucket}/sources/${TestSource}/test_*

@@ -183,6 +183,30 @@ Resource Groups & Tag Editor 콘솔 → 저장된 리소스 그룹 → `amzn-s3-
 - 복사로 발생하는 S3 요청·저장 비용은 **버킷** 비용으로 청구됩니다. 버킷은 이 스택 밖에 있으므로 필요하면 버킷에 직접 태그를 붙이세요.
 - 버킷 태그는 **S3 콘솔 → 버킷 → 속성 → 태그 → 편집**에서 추가하세요. CLI의 `put-bucket-tagging`은 기존 태그를 전부 덮어쓰므로 운영 버킷에는 쓰지 마세요.
 
+## 테스트: 소스 버킷에 파일 자동 생성 (`test/test-file-generator.yaml`)
+동기화를 시험할 때만 쓰는 별도 스택입니다. 작은 Lambda가 N분마다 prd 버킷에 CSV 파일을 만듭니다.
+
+```
+s3://amzn-s3-prd-source/sources/sales_kor/test_<yymmdd>/data/test_<HHMMSS>.csv
+```
+
+| 파라미터 | 기본값 | 설명 |
+|---|---|---|
+| `TestSource` | `sales_kor` | `sources/` 아래 소스 폴더 |
+| `IntervalMinutes` | `15` | 생성 주기(분) |
+| `FileSizeKB` | `10` | 파일 크기 (10240 = 10MB, 최대 50MB) |
+
+- 실행: CloudFormation → 스택 생성 → `test/test-file-generator.yaml` 업로드 → 스택 이름 `s3-sync-test-generator` → IAM 리소스 생성 확인.
+- 이 스택의 Lambda는 `sources/<TestSource>/test_*` 에만 쓸 수 있어 실제 데이터를 덮어쓰지 않습니다.
+- 운영 버킷에 파일이 계속 쌓이므로 **테스트가 끝나면 스택을 삭제**하고 테스트 파일을 지우세요 (`test_`로 시작하는 폴더만):
+  ```bash
+  aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "test_*" --dryrun
+  aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "test_*"
+  aws s3 rm s3://amzn-s3-dev-source/sources/sales_kor/ --recursive --exclude "*" --include "test_*"
+  ```
+  `--dryrun` 결과에 `test_`로 시작하지 않는 경로가 있으면 실행하지 마세요.
+- `deployment/dev.yaml`(Git sync)에는 포함되지 않으므로 push해도 자동 배포되지 않습니다.
+
 ## 운영
 - 복사 로그: CloudWatch `/aws/lambda/amzn-s3-prd-to-dev-sync`
 - 알림 로그: CloudWatch `/aws/lambda/amzn-s3-prd-to-dev-sync-notify`
