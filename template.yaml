@@ -14,7 +14,7 @@ Parameters:
     Description: 대상 버킷에 붙일 prefix (예 raw/). 빈 값이면 소스와 같은 경로
   SourceNames:
     Type: String
-    Description: "복사 대상 소스 이름 (콤마 구분). sources/{이름}/{yyyymmdd}/data/ 하위 파일 전체가 대상. 예 sales_hybris,sales_pos"
+    Description: "복사 대상 소스 이름 (콤마 구분). sources/{이름}/{폴더}/data/ 하위 파일 전체가 대상 (폴더 이름 제한 없음). 예 sales_hybris,sales_pos"
   NotifyEmail:
     Type: String
     Description: 실패 알림과 일일 리포트를 받을 이메일
@@ -54,8 +54,8 @@ Resources:
           DEST = os.environ["DEST_BUCKET"]
           DEST_PREFIX = os.environ.get("DEST_PREFIX", "")
           NAMES = [n.strip().strip("/") for n in os.environ["SOURCE_NAMES"].split(",") if n.strip()]
-          # 대상: sources/{이름}/{yyyymmdd}/data/ 하위의 모든 파일
-          TARGET = re.compile(r"^sources/(%s)/(\d{8})/data/.*[^/]$" % "|".join(map(re.escape, NAMES)))
+          # 대상: sources/{이름}/{폴더}/data/ 하위의 모든 파일 (폴더 이름 제한 없음)
+          TARGET = re.compile(r"^sources/(%s)/([^/]+)/data/.*[^/]$" % "|".join(map(re.escape, NAMES)))
           # 1GB 이하: CopyObject 1회 / 초과: 256MB 단위 병렬 multipart copy (5GB 초과 지원)
           CFG = TransferConfig(multipart_threshold=1 << 30,
                                multipart_chunksize=256 << 20, max_concurrency=10)
@@ -72,7 +72,7 @@ Resources:
               s3.copy({"Bucket": bucket, "Key": key}, DEST, DEST_PREFIX + key,
                       ExtraArgs=extra, Config=CFG)
               # 일일 리포트가 집계하는 로그 (JSON 한 줄)
-              print(json.dumps({"status": "copied", "source": m.group(1), "date": m.group(2),
+              print(json.dumps({"status": "copied", "source": m.group(1), "folder": m.group(2),
                                 "key": key, "size": size}))
 
 
@@ -238,16 +238,16 @@ Resources:
               end = datetime.now(KST)
               start = end - timedelta(days=1)
               ok = query(E["SYNC_LOG_GROUP"], start, end,
-                         'filter status="copied" | stats count(*) as files, sum(size) as bytes by source, date')
-              ok.sort(key=lambda r: (r["source"], r["date"]))
+                         'filter status="copied" | stats count(*) as files, sum(size) as bytes by source, folder')
+              ok.sort(key=lambda r: (r["source"], r["folder"]))
               ng = query(E["NOTIFY_LOG_GROUP"], start, end,
                          'filter status="failed" | fields key, error | sort @timestamp asc')
               files = sum(int(r["files"]) for r in ok)
               total = sum(float(r.get("bytes") or 0) for r in ok)
               lines = ["기간: %s ~ %s (KST)" % (start.strftime("%Y-%m-%d %H:%M"), end.strftime("%Y-%m-%d %H:%M")),
                        "결과: 성공 %d개 (%s) / 실패 %d개" % (files, human(total), len(ng)), "",
-                       "[처리 내역] 소스 / 날짜 폴더 / 파일 수 / 용량"]
-              lines += ["  %s / %s / %s개 / %s" % (r["source"], r["date"], r["files"], human(float(r.get("bytes") or 0))) for r in ok]
+                       "[처리 내역] 소스 / 폴더 / 파일 수 / 용량"]
+              lines += ["  %s / %s / %s개 / %s" % (r["source"], r["folder"], r["files"], human(float(r.get("bytes") or 0))) for r in ok]
               if not ok:
                   lines.append("  처리된 파일 없음 (소스 파일/EventBridge 설정 확인)")
               if ng:
