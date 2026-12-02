@@ -253,7 +253,8 @@ Resources:
       # - failure(): OnFailure destination of SyncFunction. Only logs one JSON line
       #   (key, error code, message) for investigation in CloudWatch; nothing is mailed per file.
       # - digest(): every 15 min, if anything failed in the previous 15-min window (ends 2 min
-      #   before the run for log ingestion lag): one mail "total N, M failed". No file names.
+      #   before the run for log ingestion lag): one mail. No file names. Body:
+      #     "<total> of which <M> failed" / "* send time : HH:MM~HH:MM KST" / "* error types : Code n, ..."
       # - report(): 08:00 KST mail "total N, X succeeded / M failed" + copied files per
       #   source/folder (max MAX_ROWS rows). No file names. Body capped at 200 KB (SNS: 256 KB).
       # - Template is ASCII-only; Korean text is unicode escapes:
@@ -267,7 +268,8 @@ Resources:
           sns, logs = boto3.client("sns"), boto3.client("logs")
           E = os.environ
           KST = timezone(timedelta(hours=9))
-          FAIL_FMT = "\ucd1d %d\uac74 \uc911 %d\uac74 \uc2e4\ud328"
+          FAIL_FMT = "\ucd1d %d\uac74 \uc911 %d\uac74 \uc2e4\ud328\n\n* \uc804\uc1a1 \uc2dc\uac04 : %s\n* \uc5d0\ub7ec \uc720\ud615 : %s"
+          ERR_ITEM = "%s %d\uac74"
           REPORT_FMT = "\ucd1d %d\uac74 \uc911 %d\uac74 \uc131\uacf5 / %d\uac74 \uc2e4\ud328"
           UNIT, MORE = "\uac1c", "\uc678"
           MAX_ROWS = 300
@@ -297,18 +299,19 @@ Resources:
           def counts(start, end):
               ok = query(E["SYNC_LOG_GROUP"], start, end, COPIED)
               ng = query(E["NOTIFY_LOG_GROUP"], start, end, FAILED)
-              return (int(ok[0]["n"]) if ok else 0), sum(int(r["n"]) for r in ng), sorted(r["error"] for r in ng)
+              return (int(ok[0]["n"]) if ok else 0), sum(int(r["n"]) for r in ng), ng
 
 
           def digest(t):
               end = datetime.fromisoformat(t.replace("Z", "+00:00")).replace(second=0) - timedelta(minutes=2)
               start = end - timedelta(minutes=15)
-              ok, ng, codes = counts(start, end)
+              ok, ng, errs = counts(start, end)
               if not ng:
                   return
               span = "%s~%s KST" % (start.astimezone(KST).strftime("%H:%M"), end.astimezone(KST).strftime("%H:%M"))
-              publish("[S3 Sync] FAILED %d/%d (%s) %s" % (ng, ok + ng, ",".join(codes), span),
-                      "%s\n%s" % (span, FAIL_FMT % (ok + ng, ng)))
+              errs = ", ".join(ERR_ITEM % (r["error"], int(r["n"]))
+                               for r in sorted(errs, key=lambda r: (-int(r["n"]), r["error"])))
+              publish("[S3 Sync] FAILED %d/%d" % (ng, ok + ng), FAIL_FMT % (ok + ng, ng, span, errs))
 
 
           def report():
