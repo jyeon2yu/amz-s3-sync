@@ -36,14 +36,16 @@ def test_source_names_validation(template, value, ok):
     assert bool(re.fullmatch(_pattern(template, "SourceNames"), value)) is ok
 
 
-@pytest.mark.parametrize("value, ok", [("inbound_source/", True), ("other_root/", True),
-                                       ("", False), ("inbound_source", False), ("/x/", False), ("a/b/", False)])
+@pytest.mark.parametrize("value, ok", [
+    ("live_rawdata_to_azuredbx/", True), ("other_root/", True),
+    ("", False), ("live_rawdata_to_azuredbx", False), ("/x/", False), ("a/b/", False),
+])
 def test_dest_root_validation(template, value, ok):
     assert bool(re.fullmatch(_pattern(template, "DestRoot"), value)) is ok
 
 
 def test_dest_root_default_and_sources_rejected(template):
-    assert template["Parameters"]["DestRoot"]["Default"] == "inbound_source/"
+    assert template["Parameters"]["DestRoot"]["Default"] == "live_rawdata_to_azuredbx/"
     assert template["Rules"]["ProtectDevSources"]["Assertions"][0]["Assert"] == {
         "Fn::Not": [{"Fn::Equals": [{"Fn::Ref": "DestRoot"}, "sources/"]}]}
 

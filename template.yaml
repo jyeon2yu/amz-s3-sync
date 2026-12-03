@@ -14,10 +14,10 @@ Parameters:
     ConstraintDescription: Must be a valid S3 bucket name.
   DestRoot:
     Type: String
-    Default: inbound_source/
+    Default: live_rawdata_to_azuredbx/
     Description: "Top-level folder in the destination bucket: prd sources/{name}/... is copied to {DestRoot}{name}/... Must NOT be sources/ (the dev bucket already has its own sources/ data)."
     AllowedPattern: "^[A-Za-z0-9_.-]+/$"
-    ConstraintDescription: "A single folder name ending with / (e.g. inbound_source/)."
+    ConstraintDescription: "A single folder name ending with / (e.g. live_rawdata_to_azuredbx/)."
   SourceNames:
     Type: String
     Default: "*"
@@ -217,7 +217,7 @@ Resources:
       SourceArn: !GetAtt ObjectCreatedRule.Arn
 
   # =====================================================================
-  # 2) Notify Lambda: (a) 15-min failure digest mail  (b) daily report at 08:00 KST
+  # 2) Notify Lambda: (a) 10-min failure digest mail  (b) daily report at 08:00 KST
   # =====================================================================
   NotifyFunction:
     Type: AWS::Lambda::Function
@@ -243,7 +243,7 @@ Resources:
 
           - log_failure(): OnFailure destination of the sync Lambda. Logs one JSON line (key, error code,
             message) for investigation in CloudWatch; nothing is mailed per file.
-          - send_failure_digest(): every 15 min. If anything failed in the previous 15-min window (ends 2 min
+          - send_failure_digest(): every 10 min. If anything failed in the previous 10-min window (ends 2 min
             before the run for log ingestion lag), sends one mail with counts only (no file names).
           - send_daily_report(): 08:00 KST. Counts of the last 24 hours and error types.
           """
@@ -261,6 +261,7 @@ Resources:
           SYNC_LOG_GROUP = os.environ["SYNC_LOG_GROUP"]
           NOTIFY_LOG_GROUP = os.environ["NOTIFY_LOG_GROUP"]
           KST = timezone(timedelta(hours=9))
+          DIGEST_MINUTES = 10  # failure digest window; same as the FailureDigestRule schedule
           # Mail text (Korean, unicode escapes in the template):
           #   FAIL_FMT   = "total N, M failed / * send time : ... / * error types : ..."
           #   REPORT_FMT = "total N, X ok / M failed / * period : ... / * error types : ..."
@@ -312,7 +313,7 @@ Resources:
 
           def send_failure_digest(event_time):
               window_end = datetime.fromisoformat(event_time.replace("Z", "+00:00")).replace(second=0) - timedelta(minutes=2)
-              window_start = window_end - timedelta(minutes=15)
+              window_start = window_end - timedelta(minutes=DIGEST_MINUTES)
               copied_count, failed_count, error_rows = count_results(window_start, window_end)
               if not failed_count:
                   return
@@ -417,14 +418,15 @@ Resources:
       Principal: events.amazonaws.com
       SourceArn: !GetAtt DailyReportRule.Arn
 
-  # Every 15 min: one mail summarizing failures of the previous window (no mail if none)
+  # Every 10 min: one mail summarizing failures of the previous window (no mail if none).
+  # Keep the schedule in sync with DIGEST_MINUTES in NotifyFunction.
   FailureDigestRule:
     Type: AWS::Events::Rule
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
         - { Key: Component, Value: notify }
-      ScheduleExpression: cron(0/15 * * * ? *)
+      ScheduleExpression: cron(0/10 * * * ? *)
       Targets:
         - Id: failure-digest
           Arn: !GetAtt NotifyFunction.Arn

@@ -5,8 +5,8 @@ template-file-path: ./template.yaml
 parameters:
   SourceBucket: amzn-s3-prd-source
   DestBucket: amzn-s3-dev-source
-  # dev bucket already has its own sources/; prd sources/{name}/... goes to inbound_source/{name}/...
-  DestRoot: inbound_source/
+  # dev bucket already has its own sources/; prd sources/{name}/... goes to live_rawdata_to_azuredbx/{name}/...
+  DestRoot: live_rawdata_to_azuredbx/
   SourceNames: "*"
   # 0 = no reserved concurrency. Set to 20 once the account's Lambda concurrency
   # limit is confirmed to be 1000 (with a limit of 10, reserving 20 fails the deploy).

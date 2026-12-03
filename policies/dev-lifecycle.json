@@ -3,7 +3,7 @@
     {
       "ID": "sync-sources-expire-90d",
       "Status": "Enabled",
-      "Filter": { "Prefix": "inbound_source/" },
+      "Filter": { "Prefix": "live_rawdata_to_azuredbx/" },
       "Expiration": { "Days": 90 },
       "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
       "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 7 }
@@ -11,7 +11,7 @@
     {
       "ID": "sync-sources-remove-delete-markers",
       "Status": "Enabled",
-      "Filter": { "Prefix": "inbound_source/" },
+      "Filter": { "Prefix": "live_rawdata_to_azuredbx/" },
       "Expiration": { "ExpiredObjectDeleteMarker": true }
     }
   ]

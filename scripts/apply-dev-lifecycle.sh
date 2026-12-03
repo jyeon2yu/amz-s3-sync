@@ -30,7 +30,7 @@ versioning=$(aws s3api get-bucket-versioning --bucket "$BUCKET" --query Status -
 echo "버킷: $BUCKET / 대상 경로: $PREFIX / 버전 관리: ${versioning:-None}"
 [ "$versioning" = "Enabled" ] && echo "  -> 버전 관리가 켜져 있어 이전 버전도 1일 뒤 완전 삭제됩니다."
 
-config=$(sed "s|\"Prefix\": \"inbound_source/\"|\"Prefix\": \"$PREFIX\"|g" dev-lifecycle.json)
+config=$(sed "s|\"Prefix\": \"live_rawdata_to_azuredbx/\"|\"Prefix\": \"$PREFIX\"|g" dev-lifecycle.json)
 echo "$config" | python3 -m json.tool >/dev/null   # JSON 문법 확인
 echo; echo "===== 적용할 규칙 ====="; echo "$config"
 echo; echo "주의: $PREFIX 아래에서 dev에 복사된 지 90일이 지난 파일은 영구 삭제됩니다 (복구 불가)."

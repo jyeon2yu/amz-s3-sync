@@ -1,4 +1,4 @@
-"""NotifyFunction: failure logging, 15-min failure digest, daily report (exact mail formats)."""
+"""NotifyFunction: failure logging, 10-min failure digest, daily report (exact mail formats)."""
 import io
 import json
 from contextlib import redirect_stdout
@@ -45,7 +45,7 @@ def test_failure_only_logs(notify, message, condition, code):
     assert notify.sns_client.sent == []  # no mail per file
 
 
-def digest(notify, copied, failed, time="2026-12-03T01:15:00Z"):
+def digest(notify, copied, failed, time="2026-12-03T01:20:00Z"):
     notify.logs_client = FakeLogs(copied, failed)
     notify.handler({"action": "failure_digest", "time": time}, None)
 
@@ -55,13 +55,13 @@ def test_digest_no_mail_when_nothing_failed(notify):
     assert notify.sns_client.sent == []
 
 
-def test_digest_window_is_previous_15_minutes_minus_2(notify):
+def test_digest_window_is_previous_10_minutes_minus_2(notify):
     digest(notify, 117, {})
     query = notify.logs_client.queries[0]
     def to_utc_hhmm(epoch_seconds):
         return datetime.fromtimestamp(epoch_seconds, timezone.utc).strftime("%H:%M")
 
-    assert (to_utc_hhmm(query["start"]), to_utc_hhmm(query["end"])) == ("00:58", "01:13")
+    assert (to_utc_hhmm(query["start"]), to_utc_hhmm(query["end"])) == ("01:08", "01:18")
 
 
 def test_digest_mail_format(notify):
@@ -72,7 +72,7 @@ def test_digest_mail_format(notify):
     assert mail["Message"] == (
         "총 120건 중 3건 실패\n"
         "\n"
-        "* 전송 시간 : 09:58~10:13 KST\n"
+        "* 전송 시간 : 10:08~10:18 KST\n"
         "* 에러 유형 : AccessDenied 2건, Timeout 1건"
     )
 
@@ -134,3 +134,9 @@ def test_mail_subjects_are_ascii(notify, monkeypatch):
 def test_unknown_event_is_ignored(notify):
     notify.handler({"something": 1}, None)
     assert notify.sns_client.sent == []
+
+
+def test_digest_schedule_matches_window(notify, template):
+    """The 10-min schedule and the code's window length must stay equal (no gaps, no double counting)."""
+    schedule = template["Resources"]["FailureDigestRule"]["Properties"]["ScheduleExpression"]
+    assert schedule == "cron(0/%d * * * ? *)" % notify.DIGEST_MINUTES == "cron(0/10 * * * ? *)"

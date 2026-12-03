@@ -22,7 +22,7 @@ def s3():
 
 @pytest.fixture
 def sync(load_lambda, s3):
-    def _sync(source_names="*", dest_root="inbound_source/"):
+    def _sync(source_names="*", dest_root="live_rawdata_to_azuredbx/"):
         return load_lambda("SyncFunction", DEST_BUCKET=DST, DEST_ROOT=dest_root, SOURCE_NAMES=source_names)
     return _sync
 
@@ -42,7 +42,7 @@ def run(fn, ev):
     return out.getvalue()
 
 
-def dest(key, root="inbound_source/"):
+def dest(key, root="live_rawdata_to_azuredbx/"):
     """prd sources/{name}/... -> dev {root}{name}/..."""
     assert key.startswith("sources/")
     return root + key[len("sources/"):]
@@ -161,13 +161,14 @@ def test_old_event_does_not_overwrite_newer_version(s3, sync):
     assert s3.get_object(Bucket=DST, Key=dest(key))["Body"].read() == b"v2"
 
 
-def test_copies_to_inbound_source_and_never_touches_dev_sources(s3, sync):
+def test_copies_to_live_rawdata_to_azuredbx_and_never_touches_dev_sources(s3, sync):
     """The dev bucket has its own data under sources/: it must never be written."""
     key = "sources/sales_kor/20261201/data/a.csv"
     s3.put_object(Bucket=DST, Key=key, Body=b"dev-own-data")
     fn = sync()
     run(fn, event(key, put(s3, key, b"from-prd")))
-    assert s3.get_object(Bucket=DST, Key="inbound_source/sales_kor/20261201/data/a.csv")["Body"].read() == b"from-prd"
+    copied_key = "live_rawdata_to_azuredbx/sales_kor/20261201/data/a.csv"
+    assert s3.get_object(Bucket=DST, Key=copied_key)["Body"].read() == b"from-prd"
     assert s3.get_object(Bucket=DST, Key=key)["Body"].read() == b"dev-own-data"
 
 
@@ -178,7 +179,7 @@ def test_custom_dest_root(s3, sync):
     assert s3.get_object(Bucket=DST, Key="other_root/sales_kor/20261201/data/a.csv")["Body"].read() == b"x"
 
 
-@pytest.mark.parametrize("bad_root", ["sources/", "inbound_source"])
+@pytest.mark.parametrize("bad_root", ["sources/", "live_rawdata_to_azuredbx"])
 def test_refuses_dest_root_sources_or_without_slash(sync, bad_root):
     with pytest.raises(ValueError):
         sync(dest_root=bad_root)
