@@ -305,7 +305,7 @@ Lambda 콘솔 → `amzn-s3-prd-to-dev-sync` → **구성** 탭 → **권한** �
 |:---:|---|---|
 | 1 | CloudFormation → 스택 `amzn-s3-prd-to-dev-sync` | 상태 `CREATE_COMPLETE` 또는 `UPDATE_COMPLETE` |
 | 2 | S3 → 운영 버킷 → 속성 → Amazon EventBridge | **켜짐**. 이벤트 알림 숫자가 설치 때 메모한 것과 같음 (줄었다면 다른 팀 설정이 바뀐 것이니 운영 버킷 담당자에게 알림) |
-| 3 | EventBridge → 규칙 → 이름이 `amzn-s3-prd-to-dev-sync-`로 시작하는 규칙 3개 | 모두 **활성화됨** |
+| 3 | EventBridge → 규칙 → 검색창에 `amzn-s3-prd-to-dev-sync` 입력 → 규칙 3개 ([안 보이면](#7-잠시-멈추기--다시-켜기)) | 모두 **활성화됨** |
 | 4 | Lambda → `amzn-s3-prd-to-dev-sync` → 구성 → 동시성 | "예약된 동시성"이 **0이 아님** (0이면 멈춘 상태) |
 | 5 | SNS → 주제 `…-notify` → 구독 | 받는 사람마다 상태 **확인됨** ("확인 보류 중"이면 Confirm을 안 누른 것) |
 | 6 | CloudWatch → 경보 → `amzn-s3-prd-to-dev-sync-notify-errors` | 상태 **정상(OK)** 또는 **데이터 부족** |
@@ -359,7 +359,15 @@ SNS 콘솔 → 주제 `amzn-s3-prd-to-dev-sync-notify` → **구독 생성**(추
 | **다시 켜기** | 같은 함수 → **구성** → **동시성** → **편집** → **예약되지 않은 계정 동시성 사용**(또는 원래 `SyncMaxConcurrency` 값) → 저장 | 같은 규칙 → **활성화** |
 | **멈춘 동안 생긴 파일** | 대기했다가 **다시 켜면 자동 복사**. 단 6시간이 넘은 것은 복사되지 않고 실패 메일로 알려 줌 | **자동 복사 안 됨** (멈춘 기간의 파일은 개발 버킷에 생기지 않음) |
 
-- **메일도 멈추려면**: EventBridge 규칙 `…-DailyReportRule-…`, `…-FailureDigestRule-…`도 비활성화합니다. 일일 리포트를 켜 두면 `총 0건`으로 와서 멈춘 상태를 확인할 수 있습니다.
+- **메일도 멈추려면**: 아래 두 규칙도 비활성화합니다. 일일 리포트를 켜 두면 `총 0건`으로 와서 멈춘 상태를 확인할 수 있습니다.
+  - `amzn-s3-prd-to-dev-sync-DailyReportRule-…`: 매일 08:00 리포트
+  - `amzn-s3-prd-to-dev-sync-FailureDigestRule-…`: 10분 실패 요약
+
+> **규칙이 목록에 안 보일 때**
+> - 규칙 이름 끝(`…`)에는 임의 문자가 붙습니다. EventBridge 규칙 화면의 검색창은 **이름 앞부분으로만** 찾으므로, `DailyReportRule`이 아니라 **`amzn-s3-prd-to-dev-sync`** 로 검색하세요.
+> - 이벤트 버스가 **default**이고, 화면 오른쪽 위 리전이 스택과 같은지 확인하세요.
+> - 왼쪽 메뉴의 **규칙(Rules)** 화면입니다. **일정(Scheduler → Schedules)** 화면에는 나오지 않습니다.
+> - 그래도 없으면 가장 확실한 방법: CloudFormation → 스택 `amzn-s3-prd-to-dev-sync` → **리소스** 탭 → 논리적 ID가 `DailyReportRule`(또는 `FailureDigestRule`, `ObjectCreatedRule`)인 줄의 **물리적 ID** 링크를 누르면 그 규칙 화면이 바로 열립니다.
 - **운영 버킷의 EventBridge 설정(3-2)은 끄지 마세요.** 다른 시스템도 쓰고 있을 수 있습니다.
 - **멈춘 동안에는 스택을 업데이트하지 마세요.** 업데이트하면 멈춘 설정이 풀릴 수 있습니다.
 
