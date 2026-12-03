@@ -10,13 +10,19 @@
         "arn:aws:s3:::amzn-s3-dev-source",
         "arn:aws:s3:::amzn-s3-dev-source/*"
       ],
-      "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
     },
     {
       "Sid": "AllowSyncLambdaWriteSources",
       "Effect": "Allow",
-      "Principal": { "AWS": "<SYNC_ROLE_ARN>" },
-      "Action": [ "s3:PutObject", "s3:AbortMultipartUpload" ],
+      "Principal": {
+        "AWS": "<SYNC_ROLE_ARN>"
+      },
+      "Action": "s3:PutObject",
       "Resource": "arn:aws:s3:::amzn-s3-dev-source/<DEST_ROOT>*"
     }
   ]

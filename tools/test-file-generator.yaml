@@ -42,27 +42,29 @@ Resources:
           # Writes sources/{TEST_SOURCE}/test_{yymmdd}/data/test_{HHMMSS}.csv (KST) of SIZE_KB
           import os
           from datetime import datetime, timedelta, timezone
+
           import boto3
 
-          s3 = boto3.client("s3")
+          s3_client = boto3.client("s3")
+          BUCKET = os.environ["BUCKET"]
+          TEST_SOURCE = os.environ["TEST_SOURCE"]
+          SIZE_BYTES = int(os.environ["SIZE_KB"]) * 1024
 
 
           def handler(event, context):
               now = datetime.now(timezone(timedelta(hours=9)))
-              key = "sources/%s/test_%s/data/test_%s.csv" % (
-                  os.environ["TEST_SOURCE"], now.strftime("%y%m%d"), now.strftime("%H%M%S"))
+              key = "sources/%s/test_%s/data/test_%s.csv" % (TEST_SOURCE, now.strftime("%y%m%d"), now.strftime("%H%M%S"))
               header = "created_at_kst,request_id,line\n"
-              row = "%s,%s," % (now.isoformat(timespec="seconds"), context.aws_request_id)
-              size = int(os.environ["SIZE_KB"]) * 1024
-              lines, n, i = [header], len(header), 0
-              while n < size:
-                  line = "%s%08d\n" % (row, i)
+              row_prefix = "%s,%s," % (now.isoformat(timespec="seconds"), context.aws_request_id)
+              lines, written_bytes, line_number = [header], len(header), 0
+              while written_bytes < SIZE_BYTES:
+                  line = "%s%08d\n" % (row_prefix, line_number)
                   lines.append(line)
-                  n += len(line)
-                  i += 1
-              body = "".join(lines).encode()[:size]
-              s3.put_object(Bucket=os.environ["BUCKET"], Key=key, Body=body, ContentType="text/csv")
-              print("put s3://%s/%s (%d bytes)" % (os.environ["BUCKET"], key, len(body)))
+                  written_bytes += len(line)
+                  line_number += 1
+              body = "".join(lines).encode()[:SIZE_BYTES]
+              s3_client.put_object(Bucket=BUCKET, Key=key, Body=body, ContentType="text/csv")
+              print("put s3://%s/%s (%d bytes)" % (BUCKET, key, len(body)))
               return key
 
   GeneratorLogGroup:

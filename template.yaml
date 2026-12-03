@@ -58,7 +58,7 @@ Resources:
       Handler: index.handler
       Architectures: [arm64]   # ~20% cheaper than x86
       MemorySize: 256          # server-side copy needs little memory
-      Timeout: 900             # max, for large multipart copies
+      Timeout: 900             # max; a single CopyObject of a 5 GB file can take minutes
       # Cap concurrency: excess events wait in the async queue (up to 6h), they are not lost
       ReservedConcurrentExecutions: !If [LimitSyncConcurrency, !Ref SyncMaxConcurrency, !Ref AWS::NoValue]
       Role: !GetAtt SyncRole.Arn
@@ -69,68 +69,78 @@ Resources:
           SOURCE_NAMES: !Ref SourceNames
       Code:
         ZipFile: |
-          import json, logging, os, re
+          """Sync Lambda: copy prd sources/{name}/... to the destination {DEST_ROOT}{name}/... (S3 server-side).
+
+          Triggered by EventBridge "Object Created" events (new objects and overwrites) of the source bucket.
+          """
+          import json
+          import logging
+          import os
+          import re
           from urllib.parse import unquote_plus
+
           import boto3
-          from boto3.s3.transfer import TransferConfig
           from botocore.exceptions import ClientError
 
-          log = logging.getLogger()
-          log.setLevel(logging.INFO)
-          s3 = boto3.client("s3")
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+          s3_client = boto3.client("s3")
 
-          DEST = os.environ["DEST_BUCKET"]
+          DEST_BUCKET = os.environ["DEST_BUCKET"]
           DEST_ROOT = os.environ["DEST_ROOT"]  # sources/{name}/... -> {DEST_ROOT}{name}/...
           if not DEST_ROOT.endswith("/") or DEST_ROOT == "sources/":
               raise ValueError("DEST_ROOT must end with / and must not be sources/")
-          NAMES = [n.strip().strip("/") for n in os.environ["SOURCE_NAMES"].split(",") if n.strip()]
+          SOURCE_NAMES = [name.strip().strip("/") for name in os.environ["SOURCE_NAMES"].split(",") if name.strip()]
           # "*" = every source under sources/, otherwise only the listed names
-          NAME_RE = "[^/]+" if NAMES == ["*"] else "|".join(map(re.escape, NAMES))
-          # Target: every file under sources/{name}/ at any depth.
-          # Group 2 = first folder (or file) name under the source.
-          TARGET = re.compile(r"^sources/(%s)/([^/]+)(?:/.*[^/])?$" % NAME_RE)
-          # <=1GB: single CopyObject / >1GB: parallel 256MB multipart copy (supports >5GB)
-          CFG = TransferConfig(multipart_threshold=1 << 30,
-                               multipart_chunksize=256 << 20, max_concurrency=10)
-          NOT_FOUND = {"NoSuchKey", "404"}
-          STALE = {"PreconditionFailed", "412"}  # object was overwritten by a newer version
+          SOURCE_NAME_PATTERN = "[^/]+" if SOURCE_NAMES == ["*"] else "|".join(map(re.escape, SOURCE_NAMES))
+          # Every file under sources/{name}/ at any depth; group 2 = first folder (or file) name
+          TARGET_KEY_PATTERN = re.compile(r"^sources/(%s)/([^/]+)(?:/.*[^/])?$" % SOURCE_NAME_PATTERN)
+          NOT_FOUND_CODES = {"NoSuchKey", "404"}
+          STALE_CODES = {"PreconditionFailed", "412"}  # overwritten by a newer version
+
+          # Multipart copy is intentionally not used: one CopyObject per file (max 5 GB per file).
+          # from boto3.s3.transfer import TransferConfig
+          # MULTIPART_CONFIG = TransferConfig(multipart_threshold=1 << 30, multipart_chunksize=256 << 20)
 
 
-          def copy(bucket, key, etag, size, m):
-              # Copy only if ETag matches -> an old event never overwrites a newer version
-              # TaggingDirective=REPLACE -> source tags are not read (no s3:GetObjectTagging needed)
-              extra = {"TaggingDirective": "REPLACE"}
-              if etag:
-                  extra["CopySourceIfMatch"] = '"%s"' % etag.strip('"')
-              s3.copy({"Bucket": bucket, "Key": key}, DEST, DEST_ROOT + key[len("sources/"):],
-                      ExtraArgs=extra, Config=CFG)
-              # One JSON line per copy; the daily report aggregates these.
-              # Files directly under sources/{name}/ are grouped as "(root)" (one report row).
-              folder = m.group(2) if "/" in key[m.end(1) + 1:] else "(root)"
-              print(json.dumps({"status": "copied", "source": m.group(1), "folder": folder,
-                                "key": key, "size": size}, ensure_ascii=False))  # keep non-ASCII (Korean) as-is
+          def copy_file(source_bucket, source_key, source_etag, size, key_match):
+              copy_args = {
+                  "Bucket": DEST_BUCKET,
+                  "Key": DEST_ROOT + source_key[len("sources/"):],
+                  "CopySource": {"Bucket": source_bucket, "Key": source_key},
+                  "TaggingDirective": "REPLACE",  # source tags are not read (no s3:GetObjectTagging)
+              }
+              if source_etag:  # copy only this version: a late event never overwrites a newer one
+                  copy_args["CopySourceIfMatch"] = '"%s"' % source_etag.strip('"')
+              s3_client.copy_object(**copy_args)
+              has_subfolder = "/" in source_key[key_match.end(1) + 1:]
+              print(json.dumps({"status": "copied", "source": key_match.group(1),
+                                "folder": key_match.group(2) if has_subfolder else "(root)",
+                                "key": source_key, "size": size}, ensure_ascii=False))
 
 
           def handler(event, context):
-              d = event["detail"]
-              bucket, raw = d["bucket"]["name"], d["object"]["key"]
-              etag, size = d["object"].get("etag"), d["object"].get("size", 0)
-              # EventBridge sends the key as-is (not URL-encoded): use it first, and fall back
-              # to the decoded form only if the raw key does not exist (404 needs s3:ListBucket)
-              for key in dict.fromkeys([raw, unquote_plus(raw)]):
-                  m = TARGET.match(key)
-                  if not m:
+              detail = event["detail"]
+              source_bucket = detail["bucket"]["name"]
+              raw_key = detail["object"]["key"]
+              source_etag = detail["object"].get("etag")
+              size = detail["object"].get("size", 0)
+              # EventBridge sends the key as-is (not URL-encoded); the decoded form is only a fallback
+              for source_key in dict.fromkeys([raw_key, unquote_plus(raw_key)]):
+                  key_match = TARGET_KEY_PATTERN.match(source_key)
+                  if not key_match:
                       continue
                   try:
-                      return copy(bucket, key, etag, size, m)
-                  except ClientError as e:
-                      code = e.response.get("Error", {}).get("Code", "")
-                      if code in STALE:
-                          log.info("skip (newer version exists): %s", key)
-                          return
-                      if code not in NOT_FOUND:
-                          raise  # after 2 retries -> NotifyFunction logs it -> 15-min failure digest mail
-              log.info("skip (not target or not found): %s", raw)
+                      return copy_file(source_bucket, source_key, source_etag, size, key_match)
+                  except ClientError as error:
+                      error_code = error.response.get("Error", {}).get("Code", "")
+                      if error_code in STALE_CODES:
+                          logger.info("skip (newer version exists): %s", source_key)
+                          return None
+                      if error_code not in NOT_FOUND_CODES:
+                          raise  # retried twice, then logged by NotifyFunction
+              logger.info("skip (not target or not found): %s", raw_key)
+              return None
 
   SyncLogGroup:
     Type: AWS::Logs::LogGroup
@@ -165,7 +175,7 @@ Resources:
                 Action: s3:ListBucket
                 Resource: !Sub arn:aws:s3:::${SourceBucket}
               - Effect: Allow   # only {DestRoot}; the destination's own sources/ cannot be written
-                Action: [s3:PutObject, s3:AbortMultipartUpload]
+                Action: s3:PutObject
                 Resource: !Sub arn:aws:s3:::${DestBucket}/${DestRoot}*
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
@@ -232,103 +242,122 @@ Resources:
           TOPIC_ARN: !Ref NotifyTopic
           SYNC_LOG_GROUP: !Ref SyncLogGroup
           NOTIFY_LOG_GROUP: !Ref NotifyLogGroup
-      # Code notes (outside ZipFile to stay under the 4096-byte inline limit):
-      # - failure(): OnFailure destination of SyncFunction. Only logs one JSON line
-      #   (key, error code, message) for investigation in CloudWatch; nothing is mailed per file.
-      # - digest(): every 15 min, if anything failed in the previous 15-min window (ends 2 min
-      #   before the run for log ingestion lag): one mail. No file names. Body:
-      #     "<total> of which <M> failed" / "* send time : HH:MM~HH:MM KST" / "* error types : Code n, ..."
-      # - report(): 08:00 KST mail. Body: "<total> of which <X> ok / <M> failed" /
-      #   "* period : MM-DD HH:MM ~ MM-DD HH:MM KST" / "* error types : Code n, ..." (or "none").
-      #   No file names. publish() caps the body at 200 KB (SNS: 256 KB).
-      # - Template is ASCII-only; Korean text is unicode escapes:
-      #   FAIL_FMT = "<total> of which <M> failed", REPORT_FMT = "<total> of which <X> ok / <M> failed"
       Code:
         ZipFile: |
-          import json, os, re, time
+          """Notify Lambda.
+
+          - log_failure(): OnFailure destination of the sync Lambda. Logs one JSON line (key, error code,
+            message) for investigation in CloudWatch; nothing is mailed per file.
+          - send_failure_digest(): every 15 min. If anything failed in the previous 15-min window (ends 2 min
+            before the run for log ingestion lag), sends one mail with counts only (no file names).
+          - send_daily_report(): 08:00 KST. Counts of the last 24 hours and error types.
+          - publish(): UTF-8 subject (one line, < 100 chars), ASCII retry if SNS rejects it; body <= 200 KB.
+          """
+          import json
+          import os
+          import re
+          import time
           from datetime import datetime, timedelta, timezone
+
           import boto3
 
-          sns, logs = boto3.client("sns"), boto3.client("logs")
-          E = os.environ
+          sns_client = boto3.client("sns")
+          logs_client = boto3.client("logs")
+          TOPIC_ARN = os.environ["TOPIC_ARN"]
+          SYNC_LOG_GROUP = os.environ["SYNC_LOG_GROUP"]
+          NOTIFY_LOG_GROUP = os.environ["NOTIFY_LOG_GROUP"]
           KST = timezone(timedelta(hours=9))
-          FAIL_FMT = "\ucd1d %d\uac74 \uc911 %d\uac74 \uc2e4\ud328\n\n* \uc804\uc1a1 \uc2dc\uac04 : %s\n* \uc5d0\ub7ec \uc720\ud615 : %s"
-          ERR_ITEM = "%s %d\uac74"
-          REPORT_FMT = "\ucd1d %d\uac74 \uc911 %d\uac74 \uc131\uacf5 / %d\uac74 \uc2e4\ud328\n\n* \uae30\uac04 : %s\n* \uc5d0\ub7ec \uc720\ud615 : %s"
-          NONE = "\uc5c6\uc74c"
-          COPIED = 'filter status="copied" | stats count(*) as n'
-          FAILED = 'filter status="failed" | stats count(*) as n by error'
+          # Mail text (Korean, unicode escapes in the template):
+          #   FAIL_FMT   = "total N, M failed / * send time : ... / * error types : ..."
+          #   REPORT_FMT = "total N, X ok / M failed / * period : ... / * error types : ..."
+          FAIL_FMT = (
+              "\ucd1d %d\uac74 \uc911 %d\uac74 \uc2e4\ud328\n\n"
+              "* \uc804\uc1a1 \uc2dc\uac04 : %s\n* \uc5d0\ub7ec \uc720\ud615 : %s"
+          )
+          REPORT_FMT = (
+              "\ucd1d %d\uac74 \uc911 %d\uac74 \uc131\uacf5 / %d\uac74 \uc2e4\ud328\n\n"
+              "* \uae30\uac04 : %s\n* \uc5d0\ub7ec \uc720\ud615 : %s"
+          )
+          ERROR_ITEM_FMT = "%s %d\uac74"
+          NONE_TEXT = "\uc5c6\uc74c"
+          COPIED_QUERY = 'filter status="copied" | stats count(*) as total'
+          FAILED_QUERY = 'filter status="failed" | stats count(*) as total by error'
 
 
           def handler(event, context):
-              a = event.get("action")
-              if a == "daily_report":
-                  report()
-              elif a == "failure_digest":
-                  digest(event["time"])
+              action = event.get("action")
+              if action == "daily_report":
+                  send_daily_report()
+              elif action == "failure_digest":
+                  send_failure_digest(event["time"])
               elif "requestPayload" in event:
-                  failure(event)
+                  log_failure(event)
 
 
-          def failure(e):
-              key = e["requestPayload"]["detail"]["object"]["key"]
-              msg = (e.get("responsePayload") or {}).get("errorMessage") or e["requestContext"]["condition"]
-              m = re.search(r"\((\w+)\)", msg)
-              code = m.group(1) if m else "Timeout" if "timed out" in msg else "Error"
-              print(json.dumps({"status": "failed", "key": key, "error": code, "msg": msg[:500]},
+          def log_failure(event):
+              key = event["requestPayload"]["detail"]["object"]["key"]
+              message = (event.get("responsePayload") or {}).get("errorMessage") or event["requestContext"]["condition"]
+              code_match = re.search(r"\((\w+)\)", message)
+              error_code = code_match.group(1) if code_match else "Timeout" if "timed out" in message else "Error"
+              print(json.dumps({"status": "failed", "key": key, "error": error_code, "msg": message[:500]},
                                ensure_ascii=False))
 
 
-          def counts(start, end):
-              ok = query(E["SYNC_LOG_GROUP"], start, end, COPIED)
-              ng = query(E["NOTIFY_LOG_GROUP"], start, end, FAILED)
-              return (int(ok[0]["n"]) if ok else 0), sum(int(r["n"]) for r in ng), ng
+          def count_results(start, end):
+              copied_rows = run_query(SYNC_LOG_GROUP, start, end, COPIED_QUERY)
+              error_rows = run_query(NOTIFY_LOG_GROUP, start, end, FAILED_QUERY)
+              copied_count = int(copied_rows[0]["total"]) if copied_rows else 0
+              failed_count = sum(int(row["total"]) for row in error_rows)
+              return copied_count, failed_count, error_rows
 
 
-          def digest(t):
-              end = datetime.fromisoformat(t.replace("Z", "+00:00")).replace(second=0) - timedelta(minutes=2)
-              start = end - timedelta(minutes=15)
-              ok, ng, errs = counts(start, end)
-              if not ng:
+          def format_error_types(error_rows):
+              ordered = sorted(error_rows, key=lambda row: (-int(row["total"]), row["error"]))
+              return ", ".join(ERROR_ITEM_FMT % (row["error"], int(row["total"])) for row in ordered) or NONE_TEXT
+
+
+          def send_failure_digest(event_time):
+              window_end = datetime.fromisoformat(event_time.replace("Z", "+00:00")).replace(second=0) - timedelta(minutes=2)
+              window_start = window_end - timedelta(minutes=15)
+              copied_count, failed_count, error_rows = count_results(window_start, window_end)
+              if not failed_count:
                   return
-              span = "%s~%s KST" % (start.astimezone(KST).strftime("%H:%M"), end.astimezone(KST).strftime("%H:%M"))
-              publish("[S3 Sync] FAILED %d/%d" % (ng, ok + ng), FAIL_FMT % (ok + ng, ng, span, err_text(errs)))
+              window_text = "%s~%s KST" % (window_start.astimezone(KST).strftime("%H:%M"),
+                                           window_end.astimezone(KST).strftime("%H:%M"))
+              total_count = copied_count + failed_count
+              publish("[S3 Sync] FAILED %d/%d" % (failed_count, total_count),
+                      FAIL_FMT % (total_count, failed_count, window_text, format_error_types(error_rows)))
 
 
-          def err_text(errs):
-              return ", ".join(ERR_ITEM % (r["error"], int(r["n"]))
-                               for r in sorted(errs, key=lambda r: (-int(r["n"]), r["error"]))) or NONE
+          def send_daily_report():
+              period_end = datetime.now(KST)
+              period_start = period_end - timedelta(days=1)
+              copied_count, failed_count, error_rows = count_results(period_start, period_end)
+              period_text = "%s ~ %s KST" % (period_start.strftime("%m-%d %H:%M"), period_end.strftime("%m-%d %H:%M"))
+              publish("[S3 Sync] Daily report", REPORT_FMT % (copied_count + failed_count, copied_count, failed_count,
+                                                             period_text, format_error_types(error_rows)))
 
 
-          def report():
-              end = datetime.now(KST)
-              start = end - timedelta(days=1)
-              ok, ng, errs = counts(start, end)
-              span = "%s ~ %s KST" % (start.strftime("%m-%d %H:%M"), end.strftime("%m-%d %H:%M"))
-              publish("[S3 Sync] Daily report", REPORT_FMT % (ok + ng, ok, ng, span, err_text(errs)))
-
-
-          def query(group, start, end, q):
-              qid = logs.start_query(logGroupName=group, startTime=int(start.timestamp()),
-                                     endTime=int(end.timestamp()), queryString=q, limit=10000)["queryId"]
+          def run_query(log_group, start, end, query):
+              query_id = logs_client.start_query(logGroupName=log_group, startTime=int(start.timestamp()),
+                                                 endTime=int(end.timestamp()), queryString=query, limit=10000)["queryId"]
               while True:
-                  r = logs.get_query_results(queryId=qid)
-                  if r["status"] not in ("Scheduled", "Running"):
+                  result = logs_client.get_query_results(queryId=query_id)
+                  if result["status"] not in ("Scheduled", "Running"):
                       break
                   time.sleep(1)
-              if r["status"] != "Complete":
-                  raise RuntimeError("query " + r["status"])
-              return [{f["field"]: f["value"] for f in row} for row in r["results"]]
+              if result["status"] != "Complete":
+                  raise RuntimeError("query " + result["status"])
+              return [{field["field"]: field["value"] for field in row} for row in result["results"]]
 
 
           def publish(subject, body):
               subject = " ".join(subject.split())[:99]
               body = body.encode()[:200000].decode(errors="ignore")
               try:
-                  sns.publish(TopicArn=E["TOPIC_ARN"], Subject=subject, Message=body)
-              except sns.exceptions.InvalidParameterException:
-                  sns.publish(TopicArn=E["TOPIC_ARN"], Message=body,
-                              Subject=subject.encode("ascii", "replace").decode())
+                  sns_client.publish(TopicArn=TOPIC_ARN, Subject=subject, Message=body)
+              except sns_client.exceptions.InvalidParameterException:
+                  sns_client.publish(TopicArn=TOPIC_ARN, Message=body, Subject=subject.encode("ascii", "replace").decode())
 
   NotifyLogGroup:
     Type: AWS::Logs::LogGroup

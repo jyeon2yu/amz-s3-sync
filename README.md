@@ -25,7 +25,7 @@ amzn-s3-prd-source ──Object Created──▶ EventBridge ──▶ 복사 La
 | 복사 대상 | `sources/{소스}/` 아래의 모든 파일 (깊이·폴더 이름 제한 없음). 기본은 모든 소스, 새 소스 폴더도 자동 포함 |
 | 복사 시점 | 파일 생성 또는 덮어쓰기 이벤트 직후 (몇 초 이내) |
 | 덮어쓰기 | 대상(`inbound_source/` 아래 같은 경로)도 덮어씀. 이벤트의 ETag가 현재 파일과 같을 때만 복사해, 늦게 도착한 옛 이벤트가 최신 파일을 덮지 않음 |
-| 대용량·다수 파일 | S3 안에서 직접 복사(데이터가 Lambda를 거치지 않음). 1GB 초과는 분할 복사(5GB 초과 지원). 파일마다 Lambda가 병렬 실행 |
+| 대용량·다수 파일 | S3 안에서 직접 복사(데이터가 Lambda를 거치지 않음). 파일마다 `CopyObject` 한 번 (분할 복사는 쓰지 않음, **파일 하나당 최대 5GB**). 파일마다 Lambda가 병렬 실행 |
 | 실패 처리 | 자동 재시도 2회 → 그래도 실패하면 기록 → 15분마다 요약 메일 |
 | 일일 리포트 | 매일 08:00 KST, 지난 24시간 성공·실패 건수와 에러 유형 |
 | 삭제 | 소스에서 지운 파일은 대상에 반영하지 않음 |
@@ -47,6 +47,7 @@ scripts/
 tools/
   test-file-generator.yaml  (테스트용) 소스 버킷에 주기적으로 파일 생성하는 별도 스택
 tests/                      자동 테스트 (pytest)
+pyproject.toml              코딩 규칙(ruff)·pytest 설정
 .github/workflows/test.yml  push·PR마다 테스트 실행
 ```
 
@@ -175,7 +176,7 @@ aws s3 rm s3://amzn-s3-dev-source/inbound_source/sales_kor/test_manual/check.txt
 ./scripts/apply-dev-lifecycle.sh         # 규칙을 보여 주고 yes 입력
 ```
 - dev 버킷 `inbound_source/` 아래 파일을 **dev에 복사된 날부터 90일** 뒤 영구 삭제합니다. 폴더 이름의 날짜와는 관계없습니다.
-- 버전 관리가 켜져 있으면 이전 버전은 1일 뒤 삭제하고, 남는 삭제 표식도 정리합니다. 미완료 분할 업로드는 7일 뒤 정리합니다.
+- 버전 관리가 켜져 있으면 이전 버전은 1일 뒤 삭제하고, 남는 삭제 표식도 정리합니다. 미완료 분할 업로드는 7일 뒤 정리합니다 (복사 Lambda는 분할 복사를 쓰지 않지만, backfill의 `aws s3 sync`는 큰 파일에 분할 복사를 씁니다).
 - `inbound_source/` 밖의 데이터(dev의 기존 `sources/` 포함)는 건드리지 않습니다. `PREFIX=sources/` 등으로는 실행되지 않게 막혀 있습니다. `DestRoot`를 바꿨다면 `PREFIX=<DestRoot>`를 앞에 붙여 실행합니다.
 - 기존 수명 주기 규칙이 있으면 덮어쓰지 않고 중단합니다.
 
@@ -265,16 +266,18 @@ S3 저장·요청 비용은 버킷 비용으로 청구되어 위 태그 집계�
 **자동 테스트**: AWS에 접속하지 않습니다. S3는 moto로 흉내 내고, Logs Insights와 메일 발송은 가짜 객체로 대체합니다. `template.yaml`의 Lambda 코드를 그대로 꺼내 실행합니다.
 ```bash
 pip install -r requirements-dev.txt
+ruff check tests
 cfn-lint template.yaml tools/test-file-generator.yaml
 pytest
 ```
 
 | 파일 | 검증 내용 |
 |---|---|
-| `tests/test_sync.py` | 복사 대상 경로, `+`·`%`·공백·한글 파일명, 지워진 파일 건너뛰기, 권한 오류 재시도, 덮어쓰기 경쟁, 분할 복사, 원본 태그를 읽지 않음 |
+| `tests/test_sync.py` | 복사 대상 경로, `+`·`%`·공백·한글 파일명, 지워진 파일 건너뛰기, 권한 오류 재시도, 덮어쓰기 경쟁, `CopyObject` 한 번만 호출, 원본 태그를 읽지 않음 |
 | `tests/test_notify.py` | 실패 시 기록만 함, 15분 요약·일일 리포트 형식(글자 단위 비교), 메일 크기 제한 |
-| `tests/test_template.py` | 리소스 목록 고정, 인라인 코드 4096바이트 한도, 템플릿 영문 전용, 입력값 검증, 최소 권한, 정책·배포 파일에 계정 ID·키·이메일 없음 |
+| `tests/test_template.py` | 리소스 목록 고정, 인라인 코드 컴파일, 템플릿 영문 전용, 입력값 검증, 최소 권한, 정책·배포 파일에 계정 ID·키·이메일 없음 |
 | `tests/test_scripts.py` | backfill 날짜 필터, 정책·수명 주기 스크립트의 안전장치 |
+| `tests/test_code_style.py` | 템플릿 안 Lambda 코드의 코딩 규칙 (`ruff`, snake_case, 한 글자 이름 금지, 분할 복사 미사용) |
 
 GitHub Actions가 `main` push와 PR마다 위 검사를 실행합니다. 워크플로는 읽기 권한만 갖고 AWS 인증 정보를 쓰지 않으며, Action은 커밋 SHA로 고정되어 있습니다.
 
@@ -292,6 +295,13 @@ s3://amzn-s3-prd-source/sources/sales_kor/test_<yymmdd>/data/test_<HHMMSS>.csv
   aws s3 rm s3://amzn-s3-dev-source/inbound_source/sales_kor/ --recursive --exclude "*" --include "test_*"
   ```
 
+## 코딩 규칙
+- **스타일**: Python 코드는 PEP 8을 따르고, 한 줄은 120자까지입니다. `ruff`가 `pyproject.toml` 설정으로 검사합니다.
+- **이름**: 변수와 함수는 `snake_case`, 모듈 상수는 `UPPER_SNAKE_CASE`를 씁니다. **한 글자 이름(`m`, `d`, `e` 등)은 쓰지 않습니다** (`_` 제외).
+- **템플릿 안 Lambda 코드**: `template.yaml`과 `tools/test-file-generator.yaml`의 `ZipFile` 코드도 같은 규칙을 따릅니다. `tests/test_code_style.py`가 코드를 꺼내 검사합니다. 한글 문구는 유니코드 이스케이프로 씁니다(템플릿은 영문 전용).
+- **변경 절차**: 코드를 고치면 테스트도 함께 고치거나 추가합니다. `main`에 반영하기 전에 GitHub Actions(`test`)가 통과해야 합니다.
+- **보안**: 키, 계정 ID, 이메일을 커밋하지 않습니다 (아래 "보안" 참고).
+
 ## 보안
 - **public 저장소**: 비밀번호, Access Key, 토큰, 실제 이메일, AWS 계정 ID를 커밋하지 마세요. 정책 파일은 자리표시자만 쓰고, 값이 채워진 파일(`*.rendered.json`, `*-filled.json`, `policies/*.local.json`)과 `.env`, 키 파일은 `.gitignore`로 막혀 있습니다.
 - **AWS 인증**: Access Key를 파일에 저장하지 말고 CloudShell이나 IAM Identity Center(SSO) 로그인을 쓰세요.
@@ -302,7 +312,8 @@ s3://amzn-s3-prd-source/sources/sales_kor/test_<yymmdd>/data/test_<HHMMSS>.csv
 ## 주의사항
 - **동시 실행 한도**: 이 계정은 Lambda 동시 실행 한도가 작아서(10 수준) `SyncMaxConcurrency`를 0보다 크게 넣으면 배포가 실패했습니다. 지금은 `0`이라, 파일이 한꺼번에 많이 들어오면 복사 Lambda가 계정 동시 실행을 모두 써서 같은 계정의 다른 Lambda가 밀릴 수 있습니다. Service Quotas → AWS Lambda → **Concurrent executions**를 1000으로 올려 달라고 요청한 뒤 `20` 정도로 설정하세요. 현재 한도는 `aws lambda get-account-settings --query AccountLimit.ConcurrentExecutions`로 확인합니다.
 - **템플릿 영문 전용**: `template.yaml`은 ASCII만 씁니다. 업로드할 때 한글이 `??`로 깨진 적이 있기 때문입니다. 메일의 한글 문구는 코드에 유니코드 이스케이프로 들어 있습니다. 템플릿에 한글을 직접 넣지 마세요.
-- **인라인 코드 크기**: Lambda 코드가 템플릿 안에 있어 함수당 4096바이트 제한을 받습니다. 지금은 복사 약 2.8KB, 알림 약 3.3KB입니다. 크게 늘려야 하면 코드를 별도 파일로 분리하는 구조로 바꿔야 합니다.
+- **파일 크기 5GB 제한**: 복사 Lambda는 분할 복사를 쓰지 않고 `CopyObject`를 한 번만 호출하므로, **5GB를 넘는 파일은 복사에 실패**하고 15분 실패 요약 메일에 잡힙니다. 그런 파일은 `backfill.sh`(aws CLI가 분할 복사)로 복사하세요.
+- **인라인 코드**: Lambda 코드는 템플릿 안(`ZipFile`)에 있습니다. CloudFormation 한도는 압축 후 4MB라 여유가 충분하며, 테스트는 읽기 쉬운 크기(20KB 이하)를 유지하는지만 확인합니다.
 - **데이터 관리**: `SourceNames=*`면 prd에 새로 생긴 소스가 검토 없이 dev로 복사됩니다. 민감한 데이터가 들어올 수 있으면 소스 이름 목록을 쓰세요.
 - **KMS 암호화**: 버킷이 SSE-KMS로 암호화돼 있으면 복사 역할에 해당 KMS 키 권한(`kms:Decrypt`, `kms:GenerateDataKey`)을 추가해야 합니다.
 - **다른 계정·리전**: 대상 버킷이 다른 AWS 계정이면 대상 버킷 정책의 쓰기 허용이 반드시 필요합니다. 소스 버킷과 스택은 같은 리전이어야 합니다.

@@ -38,8 +38,8 @@ _CfnLoader.add_multi_constructor("!", _cfn_tag)
 
 
 def load_template():
-    with open(TEMPLATE, encoding="utf-8") as f:
-        return yaml.load(f, Loader=_CfnLoader)
+    with open(TEMPLATE, encoding="utf-8") as template_file:
+        return yaml.load(template_file, Loader=_CfnLoader)
 
 
 def inline_code(function_logical_id):
@@ -56,8 +56,8 @@ def load_lambda(monkeypatch, tmp_path):
     """load_lambda("SyncFunction", ENV=value, ...) -> freshly imported module."""
 
     def _load(function_logical_id, **env):
-        for k, v in env.items():
-            monkeypatch.setenv(k, str(v))
+        for name, value in env.items():
+            monkeypatch.setenv(name, str(value))
         path = tmp_path / f"{function_logical_id}.py"
         path.write_text(inline_code(function_logical_id), encoding="utf-8")
         spec = importlib.util.spec_from_file_location(function_logical_id, path)
@@ -72,7 +72,7 @@ class FakeSNS:
     """Records publish() calls; optionally rejects non-ASCII subjects like a strict SNS."""
 
     class exceptions:  # noqa: N801 - mimic boto3 client attribute
-        class InvalidParameterException(Exception):
+        class InvalidParameterException(Exception):  # noqa: N818 - same name as the boto3 exception
             pass
 
     def __init__(self, reject_non_ascii_subject=False):
@@ -94,14 +94,16 @@ class FakeLogs:
     def __init__(self, copied=0, failed=None):
         self.copied, self.failed, self.queries = copied, failed or {}, []
 
-    def start_query(self, logGroupName, startTime, endTime, queryString, limit):
-        self.queries.append({"group": logGroupName, "start": startTime, "end": endTime, "q": queryString})
+    def start_query(self, **query_args):  # boto3 keyword names (logGroupName, startTime, ...)
+        self.queries.append({"group": query_args["logGroupName"], "start": query_args["startTime"],
+                             "end": query_args["endTime"], "query": query_args["queryString"]})
         return {"queryId": str(len(self.queries) - 1)}
 
-    def get_query_results(self, queryId):
-        q = self.queries[int(queryId)]
-        if 'status="failed"' in q["q"]:
-            rows = [[{"field": "error", "value": k}, {"field": "n", "value": str(v)}] for k, v in self.failed.items()]
+    def get_query_results(self, **query_args):
+        query = self.queries[int(query_args["queryId"])]
+        if 'status="failed"' in query["query"]:
+            rows = [[{"field": "error", "value": code}, {"field": "total", "value": str(count)}]
+                    for code, count in self.failed.items()]
         else:
-            rows = [[{"field": "n", "value": str(self.copied)}]] if self.copied else []
+            rows = [[{"field": "total", "value": str(self.copied)}]] if self.copied else []
         return {"status": "Complete", "results": rows}

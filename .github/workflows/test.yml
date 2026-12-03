@@ -28,6 +28,8 @@ jobs:
           python-version: "3.12"
       - name: Install test dependencies
         run: pip install -r requirements-dev.txt
+      - name: Lint Python (coding rules)
+        run: ruff check tests
       - name: Lint CloudFormation templates
         run: cfn-lint template.yaml tools/test-file-generator.yaml
       - name: Run tests

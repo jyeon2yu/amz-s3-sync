@@ -14,16 +14,16 @@ ENV = dict(TOPIC_ARN="arn:aws:sns:ap-northeast-2:000000000000:t", SYNC_LOG_GROUP
 @pytest.fixture
 def notify(load_lambda):
     fn = load_lambda("NotifyFunction", **ENV)
-    fn.sns = FakeSNS()
+    fn.sns_client = FakeSNS()
     return fn
 
 
 def failure_event(key, message=None, condition="RetriesExhausted"):
-    e = {"requestContext": {"condition": condition, "approximateInvokeCount": 3},
+    failure_event = {"requestContext": {"condition": condition, "approximateInvokeCount": 3},
          "requestPayload": {"detail": {"bucket": {"name": "amzn-s3-prd-source"}, "object": {"key": key}}}}
     if message is not None:
-        e["responsePayload"] = {"errorMessage": message, "errorType": "ClientError"}
-    return e
+        failure_event["responsePayload"] = {"errorMessage": message, "errorType": "ClientError"}
+    return failure_event
 
 
 ACCESS_DENIED = "An error occurred (AccessDenied) when calling the CopyObject operation: Access Denied"
@@ -42,30 +42,32 @@ def test_failure_only_logs(notify, message, condition, code):
         notify.handler(failure_event(key, message, condition), None)
     log = json.loads(out.getvalue())
     assert log["status"] == "failed" and log["key"] == key and log["error"] == code
-    assert notify.sns.sent == []  # no mail per file
+    assert notify.sns_client.sent == []  # no mail per file
 
 
 def digest(notify, copied, failed, time="2026-12-03T01:15:00Z"):
-    notify.logs = FakeLogs(copied, failed)
+    notify.logs_client = FakeLogs(copied, failed)
     notify.handler({"action": "failure_digest", "time": time}, None)
 
 
 def test_digest_no_mail_when_nothing_failed(notify):
     digest(notify, 117, {})
-    assert notify.sns.sent == []
+    assert notify.sns_client.sent == []
 
 
 def test_digest_window_is_previous_15_minutes_minus_2(notify):
     digest(notify, 117, {})
-    q = notify.logs.queries[0]
-    fmt = lambda t: datetime.fromtimestamp(t, timezone.utc).strftime("%H:%M")
-    assert (fmt(q["start"]), fmt(q["end"])) == ("00:58", "01:13")
+    query = notify.logs_client.queries[0]
+    def to_utc_hhmm(epoch_seconds):
+        return datetime.fromtimestamp(epoch_seconds, timezone.utc).strftime("%H:%M")
+
+    assert (to_utc_hhmm(query["start"]), to_utc_hhmm(query["end"])) == ("00:58", "01:13")
 
 
 def test_digest_mail_format(notify):
     digest(notify, 117, {"Timeout": 1, "AccessDenied": 2})
-    assert len(notify.sns.sent) == 1
-    mail = notify.sns.sent[0]
+    assert len(notify.sns_client.sent) == 1
+    mail = notify.sns_client.sent[0]
     assert mail["Subject"] == "[S3 Sync] FAILED 3/120"
     assert mail["Message"] == (
         "총 120건 중 3건 실패\n"
@@ -77,8 +79,8 @@ def test_digest_mail_format(notify):
 
 def test_digest_mass_failure_is_one_mail(notify):
     digest(notify, 0, {"AccessDenied": 1200})
-    assert len(notify.sns.sent) == 1
-    assert notify.sns.sent[0]["Subject"] == "[S3 Sync] FAILED 1200/1200"
+    assert len(notify.sns_client.sent) == 1
+    assert notify.sns_client.sent[0]["Subject"] == "[S3 Sync] FAILED 1200/1200"
 
 
 def report(notify, copied, failed, monkeypatch):
@@ -88,9 +90,9 @@ def report(notify, copied, failed, monkeypatch):
             return datetime(2026, 12, 3, 8, 0, tzinfo=tz)
 
     monkeypatch.setattr(notify, "datetime", Fixed)
-    notify.logs = FakeLogs(copied, failed)
+    notify.logs_client = FakeLogs(copied, failed)
     notify.handler({"action": "daily_report"}, None)
-    return notify.sns.sent[-1]
+    return notify.sns_client.sent[-1]
 
 
 def test_report_mail_format(notify, monkeypatch):
@@ -118,23 +120,23 @@ def test_report_quiet_day(notify, monkeypatch):
 def test_no_file_names_in_any_mail(notify, monkeypatch):
     digest(notify, 1, {"AccessDenied": 1})
     report(notify, 1, {"AccessDenied": 1}, monkeypatch)
-    assert all("sources/" not in m["Message"] and ".csv" not in m["Message"] for m in notify.sns.sent)
+    assert all("sources/" not in mail["Message"] and ".csv" not in mail["Message"] for mail in notify.sns_client.sent)
 
 
 def test_publish_caps_body_and_subject(notify):
     notify.publish("x" * 300 + "\nnext line", "본" * 200000)
-    mail = notify.sns.sent[0]
+    mail = notify.sns_client.sent[0]
     assert len(mail["Subject"]) <= 99 and "\n" not in mail["Subject"]
     assert len(mail["Message"].encode()) <= 200000
 
 
 def test_publish_falls_back_to_ascii_subject(notify):
-    notify.sns = FakeSNS(reject_non_ascii_subject=True)
+    notify.sns_client = FakeSNS(reject_non_ascii_subject=True)
     notify.publish("[S3 Sync] 매출", "본문 한글")
-    assert notify.sns.sent[0]["Subject"].isascii()
-    assert notify.sns.sent[0]["Message"] == "본문 한글"
+    assert notify.sns_client.sent[0]["Subject"].isascii()
+    assert notify.sns_client.sent[0]["Message"] == "본문 한글"
 
 
 def test_unknown_event_is_ignored(notify):
     notify.handler({"something": 1}, None)
-    assert notify.sns.sent == []
+    assert notify.sns_client.sent == []

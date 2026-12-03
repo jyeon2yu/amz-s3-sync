@@ -1,0 +1,12 @@
+# Coding rules (kept small on purpose): PEP 8 style, snake_case names, max 120 columns.
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "N"]   # pycodestyle, pyflakes, pep8-naming
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = "-q"
