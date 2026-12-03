@@ -4,10 +4,14 @@ Description: amzn-s3-prd-source -> amzn-s3-dev-source S3 sync (EventBridge + Lam
 Parameters:
   SourceBucket:
     Type: String
-    Default: amzn-s3-prd-source
+    Description: "Source (prd) bucket name, e.g. amzn-s3-prd-source. EventBridge notifications must be turned on for it."
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    ConstraintDescription: Must be a valid S3 bucket name.
   DestBucket:
     Type: String
-    Default: amzn-s3-dev-source
+    Description: "Destination (dev) bucket name, e.g. amzn-s3-dev-source. Must differ from SourceBucket."
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    ConstraintDescription: Must be a valid S3 bucket name.
   DestRoot:
     Type: String
     Default: inbound_source/
@@ -17,7 +21,7 @@ Parameters:
   SourceNames:
     Type: String
     Default: "*"
-    Description: "* = every source under sources/ (new sources are picked up automatically). Or limit to names, comma separated (e.g. sales_hybris,sales_kor). Copies every file under sources/{name}/ (any depth)."
+    Description: "* = every source under sources/ (new sources are picked up automatically). Or limit to names, comma separated (e.g. sales_hybris,sales_kor). Copies files under sources/{name}/{yyyymmdd}/data/ (any date folder, any depth below data/)."
     AllowedPattern: "^\\*$|^[^/,*\\s]+(,[^/,*\\s]+)*$"
     ConstraintDescription: "Use * for all sources, or names only, comma separated, no slashes or spaces (e.g. sales_hybris,sales_kor). Not sources/sales_kor/."
   SyncMaxConcurrency:
@@ -69,7 +73,7 @@ Resources:
           SOURCE_NAMES: !Ref SourceNames
       Code:
         ZipFile: |
-          """Sync Lambda: copy prd sources/{name}/... to the destination {DEST_ROOT}{name}/... (S3 server-side).
+          """Sync Lambda: copy prd sources/{name}/{yyyymmdd}/data/... to {DEST_ROOT}{name}/{yyyymmdd}/data/... (S3 server-side).
 
           Triggered by EventBridge "Object Created" events (new objects and overwrites) of the source bucket.
           """
@@ -93,8 +97,9 @@ Resources:
           SOURCE_NAMES = [name.strip().strip("/") for name in os.environ["SOURCE_NAMES"].split(",") if name.strip()]
           # "*" = every source under sources/, otherwise only the listed names
           SOURCE_NAME_PATTERN = "[^/]+" if SOURCE_NAMES == ["*"] else "|".join(map(re.escape, SOURCE_NAMES))
-          # Every file under sources/{name}/ at any depth; group 2 = first folder (or file) name
-          TARGET_KEY_PATTERN = re.compile(r"^sources/(%s)/([^/]+)(?:/.*[^/])?$" % SOURCE_NAME_PATTERN)
+          # Files under sources/{name}/{yyyymmdd}/data/ (any depth below data/).
+          # The date folder is matched dynamically (any 8 digits); group 1 = source name, group 2 = date folder.
+          TARGET_KEY_PATTERN = re.compile(r"^sources/(%s)/(\d{8})/data/.*[^/]$" % SOURCE_NAME_PATTERN)
           NOT_FOUND_CODES = {"NoSuchKey", "404"}
           STALE_CODES = {"PreconditionFailed", "412"}  # overwritten by a newer version
 
@@ -113,9 +118,7 @@ Resources:
               if source_etag:  # copy only this version: a late event never overwrites a newer one
                   copy_args["CopySourceIfMatch"] = '"%s"' % source_etag.strip('"')
               s3_client.copy_object(**copy_args)
-              has_subfolder = "/" in source_key[key_match.end(1) + 1:]
-              print(json.dumps({"status": "copied", "source": key_match.group(1),
-                                "folder": key_match.group(2) if has_subfolder else "(root)",
+              print(json.dumps({"status": "copied", "source": key_match.group(1), "folder": key_match.group(2),
                                 "key": source_key, "size": size}, ensure_ascii=False))
 
 

@@ -3,8 +3,8 @@
 운영 버킷 `amzn-s3-prd-source`의 `sources/` 아래에 파일이 생기거나 덮어써지면, 개발 버킷 `amzn-s3-dev-source`의 `inbound_source/` 아래로 자동 복사합니다. 복사 결과는 매일 메일로, 실패는 15분 단위 요약 메일로 알립니다.
 
 ```
-prd: sources/sales_kor/261201/data/a.csv
-dev: inbound_source/sales_kor/261201/data/a.csv
+prd: sources/sales_kor/20261201/data/a.csv
+dev: inbound_source/sales_kor/20261201/data/a.csv
 ```
 
 **dev 버킷에는 원래부터 있던 `sources/` 폴더가 있습니다.** 이 데이터를 덮어쓰거나 지우지 않도록 복사 Lambda, IAM 권한, 버킷 정책, 수명 주기 규칙, backfill 모두 dev의 `sources/`는 쓰지 못하게 막혀 있습니다.
@@ -22,7 +22,8 @@ amzn-s3-prd-source ──Object Created──▶ EventBridge ──▶ 복사 La
 
 | 항목 | 동작 |
 |---|---|
-| 복사 대상 | `sources/{소스}/` 아래의 모든 파일 (깊이·폴더 이름 제한 없음). 기본은 모든 소스, 새 소스 폴더도 자동 포함 |
+| 복사 대상 | `sources/{소스}/{yyyymmdd}/data/` 아래 파일 (data 아래 하위 폴더 포함). 날짜 폴더는 이름을 정해 두지 않고 **숫자 8자리면 어떤 날짜든** 잡음 (20261201, 20261202 …). 기본은 모든 소스, 새 소스 폴더도 자동 포함 |
+| 복사하지 않음 | `data/` 밖의 파일 (`…/20261201/meta/x.csv`), 날짜 폴더 밖의 파일 (`sources/sales_kor/report.csv`), 날짜가 아닌 폴더 (`latest/`, 6자리 `261201/` 등) |
 | 복사 시점 | 파일 생성 또는 덮어쓰기 이벤트 직후 (몇 초 이내) |
 | 덮어쓰기 | 대상(`inbound_source/` 아래 같은 경로)도 덮어씀. 이벤트의 ETag가 현재 파일과 같을 때만 복사해, 늦게 도착한 옛 이벤트가 최신 파일을 덮지 않음 |
 | 대용량·다수 파일 | S3 안에서 직접 복사(데이터가 Lambda를 거치지 않음). 파일마다 `CopyObject` 한 번 (분할 복사는 쓰지 않음, **파일 하나당 최대 5GB**). 파일마다 Lambda가 병렬 실행 |
@@ -113,10 +114,11 @@ prd에는 Lambda로 가는 S3 이벤트 알림이 약 70개 있습니다. **Even
 
 연결한 뒤에는 파라미터를 `deployment/dev.yaml`에서만 바꾸세요. 콘솔에서 바꾼 값은 다음 push 때 덮어써집니다. 기존 스택에 연결하기 전에는 `deployment/dev.yaml` 값이 현재 스택 값과 같은지 먼저 확인하세요.
 
-**B. 콘솔 또는 CLI**: 스택 이름 `amzn-s3-prd-to-dev-sync`, 템플릿 `template.yaml`. 파라미터는 기본값 그대로 두면 됩니다 (`DestRoot=inbound_source/`, `SourceNames=*`, `SyncMaxConcurrency=0`).
+**B. 콘솔 또는 CLI**: 스택 이름 `amzn-s3-prd-to-dev-sync`, 템플릿 `template.yaml`. **`SourceBucket`, `DestBucket`은 기본값이 없으니 직접 입력**하고, 나머지는 기본값 그대로 두면 됩니다 (`DestRoot=inbound_source/`, `SourceNames=*`, `SyncMaxConcurrency=0`).
 ```bash
 aws cloudformation deploy --template-file template.yaml \
-  --stack-name amzn-s3-prd-to-dev-sync --capabilities CAPABILITY_IAM
+  --stack-name amzn-s3-prd-to-dev-sync --capabilities CAPABILITY_IAM \
+  --parameter-overrides SourceBucket=amzn-s3-prd-source DestBucket=amzn-s3-dev-source
 ```
 배포 결과는 스택 상태가 `CREATE_COMPLETE` 또는 `UPDATE_COMPLETE`인지로 확인합니다. 실패하면 이벤트 탭에서 상태가 `*_FAILED`인 줄의 **상태 사유**를 확인하세요.
 
@@ -129,7 +131,7 @@ SNS 콘솔 → 주제 → `amzn-s3-prd-to-dev-sync-notify` → **구독 생성**
 ```bash
 python3 - <<'EOF'
 import json, fnmatch
-key = "sources/sales_kor/test_manual/check.txt"   # 테스트할 경로
+key = "sources/sales_kor/20991231/data/check.txt"   # 테스트할 경로
 c = json.load(open("prd-notification-backup.json"))
 for kind in ("LambdaFunctionConfigurations", "QueueConfigurations", "TopicConfigurations"):
     for n in c.get(kind, []):
@@ -140,16 +142,16 @@ for kind in ("LambdaFunctionConfigurations", "QueueConfigurations", "TopicConfig
             print("이 경로에 걸리는 알림:", kind, n.get("Id"), rules)
 EOF
 ```
-아무것도 출력되지 않으면 그 경로로 테스트합니다.
+아무것도 출력되지 않으면 그 경로로 테스트합니다. 날짜 폴더는 실제 데이터와 섞이지 않도록 먼 미래 날짜 `20991231`을 씁니다 (backfill 기간에도 들어가지 않음).
 ```bash
 echo "sync check" > check.txt
-aws s3 cp check.txt s3://amzn-s3-prd-source/sources/sales_kor/test_manual/check.txt
+aws s3 cp check.txt s3://amzn-s3-prd-source/sources/sales_kor/20991231/data/check.txt
 sleep 30
-aws s3 ls s3://amzn-s3-dev-source/inbound_source/sales_kor/test_manual/     # check.txt가 보이면 정상
-aws s3 ls s3://amzn-s3-dev-source/sources/sales_kor/test_manual/            # 아무것도 없어야 정상
+aws s3 ls s3://amzn-s3-dev-source/inbound_source/sales_kor/20991231/data/   # check.txt가 보이면 정상
+aws s3 ls s3://amzn-s3-dev-source/sources/sales_kor/20991231/               # 아무것도 없어야 정상
 # 확인 후 정리
-aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/test_manual/check.txt
-aws s3 rm s3://amzn-s3-dev-source/inbound_source/sales_kor/test_manual/check.txt
+aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/20991231/data/check.txt
+aws s3 rm s3://amzn-s3-dev-source/inbound_source/sales_kor/20991231/data/check.txt
 ```
 복사되지 않으면 CloudWatch 로그 `/aws/lambda/amzn-s3-prd-to-dev-sync`와 EventBridge 규칙의 모니터링 탭(`TriggeredRules`, `Invocations`)을 확인합니다. 메일은 Lambda 콘솔 → `amzn-s3-prd-to-dev-sync-notify` → 테스트 이벤트 `{"action": "daily_report"}`로 바로 받아 볼 수 있습니다.
 
@@ -177,6 +179,7 @@ aws s3 rm s3://amzn-s3-dev-source/inbound_source/sales_kor/test_manual/check.txt
 ```
 - dev 버킷 `inbound_source/` 아래 파일을 **dev에 복사된 날부터 90일** 뒤 영구 삭제합니다. 폴더 이름의 날짜와는 관계없습니다.
 - 버전 관리가 켜져 있으면 이전 버전은 1일 뒤 삭제하고, 남는 삭제 표식도 정리합니다. 미완료 분할 업로드는 7일 뒤 정리합니다 (복사 Lambda는 분할 복사를 쓰지 않지만, backfill의 `aws s3 sync`는 큰 파일에 분할 복사를 씁니다).
+- 버킷 이름과 대상 경로는 스택 파라미터(`DestBucket`, `DestRoot`)에서 읽습니다.
 - `inbound_source/` 밖의 데이터(dev의 기존 `sources/` 포함)는 건드리지 않습니다. `PREFIX=sources/` 등으로는 실행되지 않게 막혀 있습니다. `DestRoot`를 바꿨다면 `PREFIX=<DestRoot>`를 앞에 붙여 실행합니다.
 - 기존 수명 주기 규칙이 있으면 덮어쓰지 않고 중단합니다.
 
@@ -188,7 +191,8 @@ DRY_RUN=1 ./scripts/backfill.sh          # 먼저 대상만 확인 (dev 쪽 경�
 ./scripts/backfill.sh sales_kor           # 특정 소스만
 START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_hybris
 ```
-- 폴더 이름이 날짜(`yyyymmdd` 또는 `yymmdd`)면 기간 안의 폴더만, 날짜가 아닌 폴더와 소스 바로 아래 파일은 모두 복사합니다.
+- 복사 Lambda와 같은 규칙입니다: **날짜 폴더(`yyyymmdd`, 숫자 8자리) 중 기간 안의 폴더의 `data/` 아래만** 복사합니다. 날짜가 아닌 폴더, 소스 바로 아래 파일, `data/` 밖의 파일은 복사하지 않습니다.
+- 버킷 이름과 dev 경로는 스택 파라미터(`SourceBucket`, `DestBucket`, `DestRoot`)에서 읽습니다. 스택 이름이 다르면 `STACK=<스택이름>`, 스택 없이 쓰려면 `SRC_BUCKET`, `DST_BUCKET`, `DST_ROOT`를 지정합니다.
 - 이미 같은 파일은 건너뛰므로 중간에 끊겨도 다시 실행하면 됩니다. 폴더 8개씩 병렬로 처리합니다(`PARALLEL`로 조정).
 - dev 쪽 경로는 `inbound_source/{소스}/…`입니다 (`DST_ROOT`로 바꿀 수 있으며 스택의 `DestRoot`와 같아야 함). `DST_ROOT=sources/`는 거부됩니다.
 - backfill은 S3끼리 직접 복사하므로 **prd의 기존 Lambda 알림은 실행되지 않습니다**(prd에 쓰지 않음). 일일 리포트 건수에도 포함되지 않습니다.
@@ -214,9 +218,9 @@ dev의 `sources/`로 복사하던 이전 버전(`DestPrefix` 파라미터가 있
 
 | 파라미터 | 기본값 | 설명 |
 |---|---|---|
-| `SourceBucket` / `DestBucket` | `amzn-s3-prd-source` / `amzn-s3-dev-source` | 둘이 같으면 무한 복사가 되므로 배포 단계에서 거부 |
+| `SourceBucket` / `DestBucket` | (없음, **필수 입력**) | 예: `amzn-s3-prd-source` / `amzn-s3-dev-source`. 버킷 이름이 바뀔 수 있어 기본값을 두지 않음. 둘이 같으면 무한 복사가 되므로 배포 단계에서 거부 |
 | `SourceNames` | `*` | `*`면 모든 소스. 일부만 복사하려면 이름만 콤마로 구분 (`sales_hybris,sales_kor`). 경로(`sources/...`)나 공백은 거부 |
-| `DestRoot` | `inbound_source/` | dev 버킷의 최상위 복사 폴더. prd `sources/{소스}/…` → dev `{DestRoot}{소스}/…`. 폴더 이름 하나에 `/`로 끝나야 하고, **`sources/`는 배포 단계에서 거부** |
+| `DestRoot` | `inbound_source/` | dev 버킷의 최상위 복사 폴더. prd `sources/{소스}/{yyyymmdd}/data/…` → dev `{DestRoot}{소스}/{yyyymmdd}/data/…`. 폴더 이름 하나에 `/`로 끝나야 하고, **`sources/`는 배포 단계에서 거부** |
 | `SyncMaxConcurrency` | `0` | 복사 Lambda 동시 실행 예약 수. `0`은 예약하지 않음 (아래 주의사항 참고) |
 
 ## 메일
@@ -283,16 +287,16 @@ GitHub Actions가 `main` push와 PR마다 위 검사를 실행합니다. 워크�
 
 **실제 환경 테스트 (`tools/test-file-generator.yaml`)**: 별도 스택으로 배포하면, 작은 Lambda가 주기적으로 prd 버킷에 CSV 파일을 만듭니다.
 ```
-s3://amzn-s3-prd-source/sources/sales_kor/test_<yymmdd>/data/test_<HHMMSS>.csv
+s3://<SourceBucket>/sources/sales_kor/<오늘 yyyymmdd>/data/test_<HHMMSS>.csv
 ```
 - **파라미터**: `TestSource`(기본 `sales_kor`), `IntervalMinutes`(기본 15), `FileSizeKB`(기본 10, 10240이면 10MB).
-- **쓰기 범위**: `sources/<TestSource>/test_*`에만 쓸 수 있어 실제 데이터를 덮어쓰지 않습니다. Git sync 배포에는 포함되지 않습니다.
-- **주의**: 이 스택은 prd `sources/<TestSource>/test_*/data/*.csv`를 계속 만들므로, 경로 조건이 맞는 **기존 운영 Lambda 알림도 함께 실행**됩니다. 배포 전에 4단계의 경로 검사로 `sources/sales_kor/test_x/data/test_000000.csv`가 어떤 알림에도 걸리지 않는지 확인하세요. 걸린다면 `TestSource`를 걸리지 않는 소스 이름으로 바꾸세요. 예: `sales_test` (`SourceNames=*`이면 새 소스도 자동으로 복사됩니다).
-- **정리**: 테스트가 끝나면 스택을 삭제하고 `test_` 폴더만 지웁니다. `--dryrun` 결과에 `test_`로 시작하지 않는 경로가 있으면 실행하지 마세요.
+- **쓰기 범위**: `sources/<TestSource>/*/data/test_*` 이름의 파일만 쓸 수 있어 실제 데이터를 덮어쓰지 않습니다. 실제 날짜 폴더 안에 `test_`로 시작하는 파일로 만들어집니다. Git sync 배포에는 포함되지 않습니다.
+- **주의**: 이 스택은 prd `sources/<TestSource>/<yyyymmdd>/data/test_*.csv`를 계속 만들므로, 경로 조건이 맞는 **기존 운영 Lambda 알림도 함께 실행**됩니다. 배포 전에 4단계의 경로 검사로 `sources/sales_kor/20261201/data/test_000000.csv`가 어떤 알림에도 걸리지 않는지 확인하세요. 걸린다면 `TestSource`를 걸리지 않는 소스 이름으로 바꾸세요. 예: `sales_test` (`SourceNames=*`이면 새 소스도 자동으로 복사됩니다).
+- **정리**: 테스트가 끝나면 스택을 삭제하고 `data/` 아래 `test_`로 시작하는 파일만 지웁니다. `--dryrun` 결과에 파일 이름이 `test_`로 시작하지 않는 경로가 있으면 실행하지 마세요.
   ```bash
-  aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "test_*" --dryrun
-  aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "test_*"
-  aws s3 rm s3://amzn-s3-dev-source/inbound_source/sales_kor/ --recursive --exclude "*" --include "test_*"
+  aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "*/data/test_*" --dryrun
+  aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "*/data/test_*"
+  aws s3 rm s3://amzn-s3-dev-source/inbound_source/sales_kor/ --recursive --exclude "*" --include "*/data/test_*"
   ```
 
 ## 코딩 규칙

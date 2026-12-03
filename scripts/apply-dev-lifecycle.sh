@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
-# dev 버킷에 수명 주기 규칙 적용: sources/ 아래 파일을 복사된 날부터 90일 뒤 파기.
+# dev 버킷에 수명 주기 규칙 적용: {DestRoot} 아래 파일을 dev에 복사된 날부터 90일 뒤 파기.
+# 버킷 이름과 대상 경로는 스택 파라미터(DestBucket, DestRoot)에서 읽는다 (DST_BUCKET, PREFIX로 직접 지정 가능).
 # 안전장치: 버킷에 기존 수명 주기 규칙이 있으면 덮어쓰지 않고 중단. 적용 전 내용 확인 후 yes 입력 필요.
 # 사용법: ./scripts/apply-dev-lifecycle.sh
-#         PREFIX=other_root/ ./scripts/apply-dev-lifecycle.sh   # 스택의 DestRoot를 바꾼 경우 (DestRoot와 같게)
+#         STACK=<스택이름> ./scripts/apply-dev-lifecycle.sh   # 기본 스택: amzn-s3-prd-to-dev-sync
 set -euo pipefail
 cd "$(dirname "$0")/../policies"
 
-BUCKET="${DST_BUCKET:-amzn-s3-dev-source}"
-PREFIX="${PREFIX:-inbound_source/}"
+STACK="${STACK:-amzn-s3-prd-to-dev-sync}"
+stack_param() {
+  aws cloudformation describe-stacks --stack-name "$STACK" --output text \
+    --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue"
+}
+BUCKET="${DST_BUCKET:-$(stack_param DestBucket)}"
+PREFIX="${PREFIX:-$(stack_param DestRoot)}"
+case "$BUCKET" in ""|None) echo "버킷 이름을 알 수 없습니다. 스택($STACK)을 확인하거나 DST_BUCKET을 지정하세요."; exit 1;; esac
 # dev 버킷의 기존 sources/ 데이터가 지워지지 않도록 막는다
 case "$PREFIX" in
-  ""|/*|sources|sources/*|*[!/]) echo "PREFIX('$PREFIX')는 사용할 수 없습니다 (비어 있음, sources/, 또는 /로 끝나지 않음). 중단합니다."; exit 1;;
+  ""|None|/*|sources|sources/*|*[!/]) echo "PREFIX('$PREFIX')는 사용할 수 없습니다 (비어 있음, sources/, 또는 /로 끝나지 않음). 중단합니다."; exit 1;;
 esac
 
 if aws s3api get-bucket-lifecycle-configuration --bucket "$BUCKET" >/dev/null 2>&1; then

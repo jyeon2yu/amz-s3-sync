@@ -4,11 +4,13 @@ Description: TEST ONLY - a small Lambda writes a data file to the source bucket 
 Parameters:
   SourceBucket:
     Type: String
-    Default: amzn-s3-prd-source
+    Description: "Source (prd) bucket name, e.g. amzn-s3-prd-source."
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    ConstraintDescription: Must be a valid S3 bucket name.
   TestSource:
     Type: String
     Default: sales_kor
-    Description: Source folder under sources/. Files go only to sources/{TestSource}/test_*/ so real data is never touched.
+    Description: Source folder under sources/. Files are sources/{TestSource}/{yyyymmdd}/data/test_*.csv; only test_* names can be written.
     AllowedPattern: "^[A-Za-z0-9_-]+$"
   IntervalMinutes:
     Type: Number
@@ -39,7 +41,7 @@ Resources:
           SIZE_KB: !Ref FileSizeKB
       Code:
         ZipFile: |
-          # Writes sources/{TEST_SOURCE}/test_{yymmdd}/data/test_{HHMMSS}.csv (KST) of SIZE_KB
+          # Writes sources/{TEST_SOURCE}/{yyyymmdd}/data/test_{HHMMSS}.csv (KST) of SIZE_KB
           import os
           from datetime import datetime, timedelta, timezone
 
@@ -53,7 +55,7 @@ Resources:
 
           def handler(event, context):
               now = datetime.now(timezone(timedelta(hours=9)))
-              key = "sources/%s/test_%s/data/test_%s.csv" % (TEST_SOURCE, now.strftime("%y%m%d"), now.strftime("%H%M%S"))
+              key = "sources/%s/%s/data/test_%s.csv" % (TEST_SOURCE, now.strftime("%Y%m%d"), now.strftime("%H%M%S"))
               header = "created_at_kst,request_id,line\n"
               row_prefix = "%s,%s," % (now.isoformat(timespec="seconds"), context.aws_request_id)
               lines, written_bytes, line_number = [header], len(header), 0
@@ -73,7 +75,7 @@ Resources:
       LogGroupName: !Sub /aws/lambda/${AWS::StackName}
       RetentionInDays: 3
 
-  # Generator may only PUT objects under sources/{TestSource}/test_* (nothing else in the prd bucket)
+  # Generator may only PUT files named test_* under sources/{TestSource}/*/data/ (real files cannot be overwritten)
   GeneratorRole:
     Type: AWS::IAM::Role
     Properties:
@@ -90,7 +92,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: s3:PutObject
-                Resource: !Sub arn:aws:s3:::${SourceBucket}/sources/${TestSource}/test_*
+                Resource: !Sub arn:aws:s3:::${SourceBucket}/sources/${TestSource}/*/data/test_*
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !GetAtt GeneratorLogGroup.Arn
@@ -120,4 +122,4 @@ Outputs:
   FunctionName:
     Value: !Ref GeneratorFunction
   TestPath:
-    Value: !Sub s3://${SourceBucket}/sources/${TestSource}/test_*
+    Value: !Sub s3://${SourceBucket}/sources/${TestSource}/<yyyymmdd>/data/test_*

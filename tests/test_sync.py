@@ -57,16 +57,24 @@ def copied(s3, key):
 
 
 @pytest.mark.parametrize("key, names, expected", [
-    ("sources/sales_kor/261201/data/a.csv", "*", True),
-    ("sources/sales_kor/261201/b.csv", "*", True),
-    ("sources/sales_kor/261201/x/y/z/c.csv", "*", True),
-    ("sources/sales_kor/report.csv", "*", True),
-    ("sources/sales_new/20261202/d.csv", "*", True),
-    ("sources/sales_kor/261201/data/a.csv", "sales_hybris,sales_kor", True),
-    ("sources/sales_new/20261202/d.csv", "sales_hybris,sales_kor", False),
-    ("sources/sales_kor_v2/261201/a.csv", "sales_kor", False),
+    # sources/{name}/{yyyymmdd}/data/... -> copied (any date folder, any depth below data/)
+    ("sources/sales_kor/20261201/data/a.csv", "*", True),
+    ("sources/sales_kor/20261202/data/a.csv", "*", True),
+    ("sources/sales_kor/20261201/data/sub/b.csv", "*", True),
+    ("sources/sales_new/20261202/data/d.csv", "*", True),
+    ("sources/sales_kor/20261201/data/a.csv", "sales_hybris,sales_kor", True),
+    # not copied
+    ("sources/sales_new/20261202/data/d.csv", "sales_hybris,sales_kor", False),  # source not listed
+    ("sources/sales_kor/20261201/meta/c.csv", "*", False),       # not under data/
+    ("sources/sales_kor/20261201/c.csv", "*", False),            # directly under the date folder
+    ("sources/sales_kor/report.csv", "*", False),                # directly under the source
+    ("sources/sales_kor/latest/data/d.csv", "*", False),         # not a date folder
+    ("sources/sales_kor/261201/data/d.csv", "*", False),           # 6 digits is not yyyymmdd
+    ("sources/sales_kor/2026120/data/d.csv", "*", False),        # 7 digits
+    ("sources/sales_kor/20261201/x/data/d.csv", "*", False),     # data/ must be right under the date
+    ("sources/sales_kor_v2/20261201/data/a.csv", "sales_kor", False),
     ("sources/readme.txt", "*", False),
-    ("other/sales_kor/261201/e.csv", "*", False),
+    ("other/sales_kor/20261201/data/e.csv", "*", False),
 ])
 def test_target_paths(s3, sync, key, names, expected):
     fn = sync(source_names=names)
@@ -76,16 +84,16 @@ def test_target_paths(s3, sync, key, names, expected):
 
 def test_folder_marker_is_skipped(sync):
     fn = sync()
-    assert fn.TARGET_KEY_PATTERN.match("sources/sales_kor/261201/") is None
+    assert fn.TARGET_KEY_PATTERN.match("sources/sales_kor/20261201/data/") is None
     assert fn.TARGET_KEY_PATTERN.match("sources/sales_kor/") is None
 
 
 @pytest.mark.parametrize("key", [
-    "sources/sales_kor/261201/data/a+b.csv",
-    "sources/sales_kor/261201/data/rate_100%25.csv",
-    "sources/sales_kor/261201/data/SAP-C01 V28.35.pdf",
-    "sources/sales_kor/261201/data/매출 보고서_12월.csv",
-    "sources/매출_한국/2026년12월/data/정산 내역.xlsx",
+    "sources/sales_kor/20261201/data/a+b.csv",
+    "sources/sales_kor/20261201/data/rate_100%25.csv",
+    "sources/sales_kor/20261201/data/SAP-C01 V28.35.pdf",
+    "sources/sales_kor/20261201/data/매출 보고서_12월.csv",
+    "sources/매출_한국/20261201/data/정산 내역.xlsx",
 ])
 def test_raw_eventbridge_key_is_copied_as_is(s3, sync, key):
     """EventBridge sends keys unencoded: '+', '%' and spaces must not be decoded."""
@@ -98,7 +106,7 @@ def test_raw_eventbridge_key_is_copied_as_is(s3, sync, key):
 
 def test_plus_key_never_copies_the_space_twin(s3, sync):
     """If 'a+b.csv' and 'a b.csv' both exist, the event for 'a+b.csv' must copy 'a+b.csv'."""
-    plus, space = "sources/sales_kor/261201/data/a+b.csv", "sources/sales_kor/261201/data/a b.csv"
+    plus, space = "sources/sales_kor/20261201/data/a+b.csv", "sources/sales_kor/20261201/data/a b.csv"
     put(s3, space, b"space-file")
     etag = put(s3, plus, b"plus-file")
     fn = sync()
@@ -108,19 +116,19 @@ def test_plus_key_never_copies_the_space_twin(s3, sync):
 
 
 def test_url_encoded_key_falls_back_to_decoded(s3, sync):
-    key = "sources/sales_kor/261201/data/x y.csv"
+    key = "sources/sales_kor/20261201/data/x y.csv"
     fn = sync()
-    run(fn, event("sources/sales_kor/261201/data/x+y.csv", put(s3, key)))
+    run(fn, event("sources/sales_kor/20261201/data/x+y.csv", put(s3, key)))
     assert copied(s3, key)
 
 
 def test_deleted_source_file_is_skipped_without_error(sync):
     fn = sync()
-    run(fn, event("sources/sales_kor/261201/data/upload.filepart", "deadbeef"))  # 404 -> no exception
+    run(fn, event("sources/sales_kor/20261201/data/upload.filepart", "deadbeef"))  # 404 -> no exception
 
 
 def test_permission_error_is_raised_for_retry(s3, sync):
-    key = "sources/sales_kor/261201/data/a.csv"
+    key = "sources/sales_kor/20261201/data/a.csv"
     fn = sync()
 
     def deny(**copy_args):
@@ -148,7 +156,7 @@ def enforce_copy_source_if_match(fn, s3):
 
 
 def test_old_event_does_not_overwrite_newer_version(s3, sync):
-    key = "sources/sales_kor/261201/data/a.csv"
+    key = "sources/sales_kor/20261201/data/a.csv"
     fn = sync()
     enforce_copy_source_if_match(fn, s3)
     v1 = put(s3, key, b"v1")
@@ -162,19 +170,19 @@ def test_old_event_does_not_overwrite_newer_version(s3, sync):
 
 def test_copies_to_inbound_source_and_never_touches_dev_sources(s3, sync):
     """The dev bucket has its own data under sources/: it must never be written."""
-    key = "sources/sales_kor/261201/data/a.csv"
+    key = "sources/sales_kor/20261201/data/a.csv"
     s3.put_object(Bucket=DST, Key=key, Body=b"dev-own-data")
     fn = sync()
     run(fn, event(key, put(s3, key, b"from-prd")))
-    assert s3.get_object(Bucket=DST, Key="inbound_source/sales_kor/261201/data/a.csv")["Body"].read() == b"from-prd"
+    assert s3.get_object(Bucket=DST, Key="inbound_source/sales_kor/20261201/data/a.csv")["Body"].read() == b"from-prd"
     assert s3.get_object(Bucket=DST, Key=key)["Body"].read() == b"dev-own-data"
 
 
 def test_custom_dest_root(s3, sync):
-    key = "sources/sales_kor/261201/a.csv"
+    key = "sources/sales_kor/20261201/data/a.csv"
     fn = sync(dest_root="other_root/")
     run(fn, event(key, put(s3, key)))
-    assert s3.get_object(Bucket=DST, Key="other_root/sales_kor/261201/a.csv")["Body"].read() == b"x"
+    assert s3.get_object(Bucket=DST, Key="other_root/sales_kor/20261201/data/a.csv")["Body"].read() == b"x"
 
 
 @pytest.mark.parametrize("bad_root", ["sources/", "inbound_source"])
@@ -190,7 +198,7 @@ def _record_calls(fn):
 
 
 def test_small_copy_does_not_read_source_tags(s3, sync):
-    key = "sources/sales_kor/261201/small.csv"
+    key = "sources/sales_kor/20261201/data/small.csv"
     fn = sync()
     calls = _record_calls(fn)
     run(fn, event(key, put(s3, key, Tagging="team=a")))
@@ -201,7 +209,7 @@ def test_small_copy_does_not_read_source_tags(s3, sync):
 
 def test_single_copy_object_no_multipart(s3, sync):
     """Multipart copy is not used: exactly one CopyObject per file."""
-    key = "sources/sales_kor/261201/big.bin"
+    key = "sources/sales_kor/20261201/data/big.bin"
     body = b"x" * (12 << 20)
     fn = sync()
     calls = _record_calls(fn)
@@ -211,11 +219,20 @@ def test_single_copy_object_no_multipart(s3, sync):
 
 
 @pytest.mark.parametrize("key, folder", [
-    ("sources/sales_kor/a.csv", "(root)"),
-    ("sources/sales_kor/261201/b.csv", "261201"),
-    ("sources/sales_kor/261201/data/c.csv", "261201"),
+    ("sources/sales_kor/20261201/data/a.csv", "20261201"),
+    ("sources/sales_kor/20261202/data/sub/b.csv", "20261202"),
 ])
 def test_copy_log_line(s3, sync, key, folder):
     fn = sync()
     log = json.loads(run(fn, event(key, put(s3, key), size=7)))
     assert log == {"status": "copied", "source": "sales_kor", "folder": folder, "key": key, "size": 7}
+
+
+def test_same_file_in_two_date_folders_both_copied_and_overwritten(s3, sync):
+    """Updates in 20261201/data and 20261202/data are both copied; an existing destination file is overwritten."""
+    fn = sync()
+    for date_folder in ("20261201", "20261202"):
+        key = f"sources/sales_kor/{date_folder}/data/a.csv"
+        run(fn, event(key, put(s3, key, b"old")))
+        run(fn, event(key, put(s3, key, b"new " + date_folder.encode())))
+        assert s3.get_object(Bucket=DST, Key=dest(key))["Body"].read() == b"new " + date_folder.encode()

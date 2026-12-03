@@ -36,7 +36,7 @@ ACCESS_DENIED = "An error occurred (AccessDenied) when calling the CopyObject op
     (None, "EventAgeExceeded", "Error"),
 ])
 def test_failure_only_logs(notify, message, condition, code):
-    key = "sources/sales_kor/261201/data/a+b 매출.csv"
+    key = "sources/sales_kor/20261201/data/a+b 매출.csv"
     out = io.StringIO()
     with redirect_stdout(out):
         notify.handler(failure_event(key, message, condition), None)
