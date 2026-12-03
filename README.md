@@ -567,3 +567,46 @@ ruff check tests && cfn-lint template.yaml tools/test-file-generator.yaml && pyt
 - AWS 콘솔 오류 화면에는 계정 ID와 사용자 이름이 보이는 경우가 많습니다. 캡처를 공유할 때 가리세요.
 - GitHub Settings → Code security에서 Secret scanning과 Push protection을 켜세요.
 </details>
+
+<details>
+<summary><b>전체 리소스 목록</b></summary>
+
+스택 이름이 `amzn-s3-prd-to-dev-sync`일 때의 이름입니다. 이름이 `…-논리ID-임의문자`인 것은 CloudFormation이 자동으로 붙인 이름입니다.
+스택의 모든 리소스에는 `Project`(=스택 이름), `Component`(`sync`/`notify`) 태그가 붙습니다(Permission·EventInvokeConfig처럼 태그를 지원하지 않는 리소스 제외). 콘솔 **Resource Groups** → `amzn-s3-prd-to-dev-sync`에서 한 번에 볼 수 있습니다.
+
+**① 스택이 만드는 리소스 (16개, 스택을 지우면 함께 삭제)**
+
+| # | 논리 ID | 종류 | 실제 이름 | 역할·주요 설정 |
+|:---:|---|---|---|---|
+| 1 | `SyncFunction` | Lambda 함수 | `amzn-s3-prd-to-dev-sync` | 복사·backfill. python3.12, arm64, 256MB, 제한 시간 900초 |
+| 2 | `SyncLogGroup` | CloudWatch 로그 그룹 | `/aws/lambda/amzn-s3-prd-to-dev-sync` | 복사 로그, 14일 보관 |
+| 3 | `SyncRole` | IAM 역할 | `amzn-s3-prd-to-dev-sync-SyncRole-…` | 운영 `sources/*` 읽기, 운영 버킷 목록 조회, 개발 `{DestRoot}*` 쓰기, 로그 쓰기, 알림 Lambda 호출 |
+| 4 | `SyncInvokeConfig` | Lambda 비동기 호출 설정 | (SyncFunction에 붙음) | 재시도 2회, 최종 실패 시 NotifyFunction으로 전달 |
+| 5 | `ObjectCreatedRule` | EventBridge 규칙 | `amzn-s3-prd-to-dev-sync-ObjectCreatedRule-…` | 운영 버킷 `Object Created` + 키 `sources/*/*/data/*` → SyncFunction |
+| 6 | `SyncInvokePermission` | Lambda 권한 | (SyncFunction에 붙음) | ObjectCreatedRule이 SyncFunction을 호출하도록 허용 |
+| 7 | `NotifyFunction` | Lambda 함수 | `amzn-s3-prd-to-dev-sync-notify` | 실패 기록, 10분 요약·일일 리포트 메일. python3.12, arm64, 128MB, 120초 |
+| 8 | `NotifyLogGroup` | CloudWatch 로그 그룹 | `/aws/lambda/amzn-s3-prd-to-dev-sync-notify` | 실패 로그(`status="failed"`), 14일 보관 |
+| 9 | `NotifyRole` | IAM 역할 | `amzn-s3-prd-to-dev-sync-NotifyRole-…` | SNS 발행, 두 로그 그룹 조회(Logs Insights), 로그 쓰기 |
+| 10 | `NotifyTopic` | SNS 주제 | `amzn-s3-prd-to-dev-sync-notify` | 메일 발송. 구독(받는 사람)은 콘솔에서 관리 |
+| 11 | `DailyReportRule` | EventBridge 규칙(스케줄) | `amzn-s3-prd-to-dev-sync-DailyReportRule-…` | `cron(0 23 * * ? *)` = 매일 08:00 KST |
+| 12 | `DailyReportPermission` | Lambda 권한 | (NotifyFunction에 붙음) | DailyReportRule → NotifyFunction 호출 허용 |
+| 13 | `FailureDigestRule` | EventBridge 규칙(스케줄) | `amzn-s3-prd-to-dev-sync-FailureDigestRule-…` | `cron(0/10 * * * ? *)` = 10분마다 |
+| 14 | `FailureDigestPermission` | Lambda 권한 | (NotifyFunction에 붙음) | FailureDigestRule → NotifyFunction 호출 허용 |
+| 15 | `NotifyErrorsAlarm` | CloudWatch 경보 | `amzn-s3-prd-to-dev-sync-notify-errors` | NotifyFunction 오류 1건 이상(5분) → SNS 주제로 경보 메일 |
+| 16 | `ProjectResourceGroup` | Resource Groups 그룹 | `amzn-s3-prd-to-dev-sync` | `Project` 태그로 모은 콘솔 보기(무료) |
+
+**② 스택 밖에서 손으로 설정하는 것 (스택을 지워도 남음)**
+
+| 대상 | 설정 | 필수 | README |
+|---|---|:---:|---|
+| 운영 버킷 | 속성 → Amazon EventBridge **켜기** | ● | [3-2](#3-2-운영-버킷에서-eventbridge-켜기) |
+| SNS 주제 | 이메일 구독(받는 사람) | ● | [3-4](#3-4-메일-받을-사람-등록) |
+| 운영 버킷 | 버킷 정책 `DenyInsecureTransport`, `AllowSyncLambdaReadSources`, `AllowSyncLambdaListBucket` | 선택 | [3-7](#3-7-버킷-정책-선택) |
+| 개발 버킷 | 버킷 정책 `DenyInsecureTransport`, `AllowSyncLambdaWriteSources` | 선택 | [3-7](#3-7-버킷-정책-선택) |
+| 개발 버킷 | 수명 주기 규칙 `sync-expire-90d` (접두사 `live_rawdata_to_azuredbx/`) | 선택 | [3-8](#3-8-개발-버킷-90일-보관-규칙-선택) |
+| 결제 콘솔 | 비용 할당 태그 `Project`, `Component` 활성화 | 선택 | [3-9](#3-9-비용-확인-설정-선택) |
+
+- 스택을 지운 뒤에는 ②의 버킷 정책(역할 ARN이 사라져 무효가 됨)과 운영 버킷 EventBridge 설정(다른 시스템이 쓰지 않을 때만)을 정리하세요.
+- 운영·개발 버킷 자체는 이 프로젝트가 만들거나 지우지 않습니다.
+- 테스트용 `tools/test-file-generator.yaml`은 별도 스택이며 위 목록에 포함되지 않습니다.
+</details>
