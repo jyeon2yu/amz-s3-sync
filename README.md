@@ -278,7 +278,7 @@ pytest
 | 파일 | 검증 내용 |
 |---|---|
 | `tests/test_sync.py` | 복사 대상 경로, `+`·`%`·공백·한글 파일명, 지워진 파일 건너뛰기, 권한 오류 재시도, 덮어쓰기 경쟁, `CopyObject` 한 번만 호출, 원본 태그를 읽지 않음 |
-| `tests/test_notify.py` | 실패 시 기록만 함, 15분 요약·일일 리포트 형식(글자 단위 비교), 메일 크기 제한 |
+| `tests/test_notify.py` | 실패 시 기록만 함, 15분 요약·일일 리포트 형식(글자 단위 비교), 메일 제목 영문 |
 | `tests/test_template.py` | 리소스 목록 고정, 인라인 코드 컴파일, 템플릿 영문 전용, 입력값 검증, 최소 권한, 정책·배포 파일에 계정 ID·키·이메일 없음 |
 | `tests/test_scripts.py` | backfill 날짜 필터, 정책·수명 주기 스크립트의 안전장치 |
 | `tests/test_code_style.py` | 템플릿 안 Lambda 코드의 코딩 규칙 (`ruff`, snake_case, 한 글자 이름 금지, 분할 복사 미사용) |

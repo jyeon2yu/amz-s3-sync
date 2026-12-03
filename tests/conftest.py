@@ -69,20 +69,13 @@ def load_lambda(monkeypatch, tmp_path):
 
 
 class FakeSNS:
-    """Records publish() calls; optionally rejects non-ASCII subjects like a strict SNS."""
+    """Records publish() calls."""
 
-    class exceptions:  # noqa: N801 - mimic boto3 client attribute
-        class InvalidParameterException(Exception):  # noqa: N818 - same name as the boto3 exception
-            pass
-
-    def __init__(self, reject_non_ascii_subject=False):
+    def __init__(self):
         self.sent = []
-        self.reject = reject_non_ascii_subject
 
-    def publish(self, **kw):
-        if self.reject and not kw.get("Subject", "").isascii():
-            raise self.exceptions.InvalidParameterException("Subject")
-        self.sent.append(kw)
+    def publish(self, **publish_args):
+        self.sent.append(publish_args)
 
 
 class FakeLogs:

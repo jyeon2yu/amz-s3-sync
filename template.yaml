@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: amzn-s3-prd-source -> amzn-s3-dev-source S3 sync (EventBridge + Lambda server-side copy, failure mail, daily report)
+Description: S3 prd -> dev sync of sources/{name}/{yyyymmdd}/data/ (EventBridge + Lambda server-side copy, failure mail, daily report)
 
 Parameters:
   SourceBucket:
@@ -52,7 +52,6 @@ Resources:
   # =====================================================================
   SyncFunction:
     Type: AWS::Lambda::Function
-    DependsOn: SyncLogGroup
     Properties:
       Tags:
         - { Key: Project, Value: !Ref AWS::StackName }
@@ -81,7 +80,6 @@ Resources:
           import logging
           import os
           import re
-          from urllib.parse import unquote_plus
 
           import boto3
           from botocore.exceptions import ClientError
@@ -100,15 +98,13 @@ Resources:
           # Files under sources/{name}/{yyyymmdd}/data/ (any depth below data/).
           # The date folder is matched dynamically (any 8 digits); group 1 = source name, group 2 = date folder.
           TARGET_KEY_PATTERN = re.compile(r"^sources/(%s)/(\d{8})/data/.*[^/]$" % SOURCE_NAME_PATTERN)
-          NOT_FOUND_CODES = {"NoSuchKey", "404"}
-          STALE_CODES = {"PreconditionFailed", "412"}  # overwritten by a newer version
 
           # Multipart copy is intentionally not used: one CopyObject per file (max 5 GB per file).
           # from boto3.s3.transfer import TransferConfig
           # MULTIPART_CONFIG = TransferConfig(multipart_threshold=1 << 30, multipart_chunksize=256 << 20)
 
 
-          def copy_file(source_bucket, source_key, source_etag, size, key_match):
+          def copy_file(source_bucket, source_key, source_etag, key_match):
               copy_args = {
                   "Bucket": DEST_BUCKET,
                   "Key": DEST_ROOT + source_key[len("sources/"):],
@@ -119,31 +115,27 @@ Resources:
                   copy_args["CopySourceIfMatch"] = '"%s"' % source_etag.strip('"')
               s3_client.copy_object(**copy_args)
               print(json.dumps({"status": "copied", "source": key_match.group(1), "folder": key_match.group(2),
-                                "key": source_key, "size": size}, ensure_ascii=False))
+                                "key": source_key}, ensure_ascii=False))
 
 
           def handler(event, context):
               detail = event["detail"]
               source_bucket = detail["bucket"]["name"]
-              raw_key = detail["object"]["key"]
-              source_etag = detail["object"].get("etag")
-              size = detail["object"].get("size", 0)
-              # EventBridge sends the key as-is (not URL-encoded); the decoded form is only a fallback
-              for source_key in dict.fromkeys([raw_key, unquote_plus(raw_key)]):
-                  key_match = TARGET_KEY_PATTERN.match(source_key)
-                  if not key_match:
-                      continue
-                  try:
-                      return copy_file(source_bucket, source_key, source_etag, size, key_match)
-                  except ClientError as error:
-                      error_code = error.response.get("Error", {}).get("Code", "")
-                      if error_code in STALE_CODES:
-                          logger.info("skip (newer version exists): %s", source_key)
-                          return None
-                      if error_code not in NOT_FOUND_CODES:
-                          raise  # retried twice, then logged by NotifyFunction
-              logger.info("skip (not target or not found): %s", raw_key)
-              return None
+              source_key = detail["object"]["key"]  # EventBridge sends the key as-is (not URL-encoded)
+              key_match = TARGET_KEY_PATTERN.match(source_key)
+              if not key_match:
+                  logger.info("skip (not a target path): %s", source_key)
+                  return
+              try:
+                  copy_file(source_bucket, source_key, detail["object"].get("etag"), key_match)
+              except ClientError as error:
+                  error_code = error.response["Error"]["Code"]
+                  if error_code == "PreconditionFailed":  # the file was overwritten again; its own event copies it
+                      logger.info("skip (newer version exists): %s", source_key)
+                  elif error_code == "NoSuchKey":  # deleted before the copy (e.g. temp files)
+                      logger.info("skip (deleted): %s", source_key)
+                  else:
+                      raise  # retried twice, then logged by NotifyFunction
 
   SyncLogGroup:
     Type: AWS::Logs::LogGroup
@@ -254,7 +246,6 @@ Resources:
           - send_failure_digest(): every 15 min. If anything failed in the previous 15-min window (ends 2 min
             before the run for log ingestion lag), sends one mail with counts only (no file names).
           - send_daily_report(): 08:00 KST. Counts of the last 24 hours and error types.
-          - publish(): UTF-8 subject (one line, < 100 chars), ASCII retry if SNS rejects it; body <= 200 KB.
           """
           import json
           import os
@@ -343,7 +334,7 @@ Resources:
 
           def run_query(log_group, start, end, query):
               query_id = logs_client.start_query(logGroupName=log_group, startTime=int(start.timestamp()),
-                                                 endTime=int(end.timestamp()), queryString=query, limit=10000)["queryId"]
+                                                 endTime=int(end.timestamp()), queryString=query)["queryId"]
               while True:
                   result = logs_client.get_query_results(queryId=query_id)
                   if result["status"] not in ("Scheduled", "Running"):
@@ -355,12 +346,7 @@ Resources:
 
 
           def publish(subject, body):
-              subject = " ".join(subject.split())[:99]
-              body = body.encode()[:200000].decode(errors="ignore")
-              try:
-                  sns_client.publish(TopicArn=TOPIC_ARN, Subject=subject, Message=body)
-              except sns_client.exceptions.InvalidParameterException:
-                  sns_client.publish(TopicArn=TOPIC_ARN, Message=body, Subject=subject.encode("ascii", "replace").decode())
+              sns_client.publish(TopicArn=TOPIC_ARN, Subject=subject, Message=body)
 
   NotifyLogGroup:
     Type: AWS::Logs::LogGroup

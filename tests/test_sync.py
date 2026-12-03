@@ -31,8 +31,8 @@ def put(s3, key, body=b"x", **kw):
     return s3.put_object(Bucket=SRC, Key=key, Body=body, **kw)["ETag"].strip('"')
 
 
-def event(key, etag=None, size=1):
-    return {"detail": {"bucket": {"name": SRC}, "object": {"key": key, "etag": etag, "size": size}}}
+def event(key, etag=None):
+    return {"detail": {"bucket": {"name": SRC}, "object": {"key": key, "etag": etag}}}
 
 
 def run(fn, ev):
@@ -113,13 +113,6 @@ def test_plus_key_never_copies_the_space_twin(s3, sync):
     run(fn, event(plus, etag))
     assert s3.get_object(Bucket=DST, Key=dest(plus))["Body"].read() == b"plus-file"
     assert not copied(s3, space)
-
-
-def test_url_encoded_key_falls_back_to_decoded(s3, sync):
-    key = "sources/sales_kor/20261201/data/x y.csv"
-    fn = sync()
-    run(fn, event("sources/sales_kor/20261201/data/x+y.csv", put(s3, key)))
-    assert copied(s3, key)
 
 
 def test_deleted_source_file_is_skipped_without_error(sync):
@@ -224,8 +217,8 @@ def test_single_copy_object_no_multipart(s3, sync):
 ])
 def test_copy_log_line(s3, sync, key, folder):
     fn = sync()
-    log = json.loads(run(fn, event(key, put(s3, key), size=7)))
-    assert log == {"status": "copied", "source": "sales_kor", "folder": folder, "key": key, "size": 7}
+    log = json.loads(run(fn, event(key, put(s3, key))))
+    assert log == {"status": "copied", "source": "sales_kor", "folder": folder, "key": key}
 
 
 def test_same_file_in_two_date_folders_both_copied_and_overwritten(s3, sync):

@@ -123,18 +123,12 @@ def test_no_file_names_in_any_mail(notify, monkeypatch):
     assert all("sources/" not in mail["Message"] and ".csv" not in mail["Message"] for mail in notify.sns_client.sent)
 
 
-def test_publish_caps_body_and_subject(notify):
-    notify.publish("x" * 300 + "\nnext line", "본" * 200000)
-    mail = notify.sns_client.sent[0]
-    assert len(mail["Subject"]) <= 99 and "\n" not in mail["Subject"]
-    assert len(mail["Message"].encode()) <= 200000
-
-
-def test_publish_falls_back_to_ascii_subject(notify):
-    notify.sns_client = FakeSNS(reject_non_ascii_subject=True)
-    notify.publish("[S3 Sync] 매출", "본문 한글")
-    assert notify.sns_client.sent[0]["Subject"].isascii()
-    assert notify.sns_client.sent[0]["Message"] == "본문 한글"
+def test_mail_subjects_are_ascii(notify, monkeypatch):
+    """SNS email subjects: ASCII, one line, < 100 characters (Korean goes in the body only)."""
+    digest(notify, 1, {"AccessDenied": 1})
+    report(notify, 1, {}, monkeypatch)
+    for mail in notify.sns_client.sent:
+        assert mail["Subject"].isascii() and "\n" not in mail["Subject"] and len(mail["Subject"]) < 100
 
 
 def test_unknown_event_is_ignored(notify):
