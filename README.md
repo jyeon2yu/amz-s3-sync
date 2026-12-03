@@ -1,324 +1,286 @@
-# amz-s3-sync
+# S3 자동 복사 (운영 → 개발)
 
-운영(prd) 버킷의 데이터 파일이 생기거나 바뀌면, 개발(dev) 버킷으로 **몇 초 안에 자동 복사**합니다.
-복사 결과는 매일 08:00 메일로, 실패는 10분 단위 요약 메일로 알립니다.
+운영 버킷에 데이터 파일이 새로 생기거나 바뀌면, 개발 버킷으로 **몇 초 안에 자동으로 복사**합니다.
+복사 결과는 매일 아침 8시에 메일로 알려 주고, 복사에 실패하면 10분 안에 요약 메일을 보냅니다.
 
 ```
-prd: s3://amzn-s3-prd-source/sources/sales_kor/20261201/data/a.csv
-dev: s3://amzn-s3-dev-source/live_rawdata_to_azuredbx/sales_kor/20261201/data/a.csv
+운영 버킷: amzn-s3-prd-source/sources/sales_kor/20261201/data/a.csv
+     ↓ 자동 복사
+개발 버킷: amzn-s3-dev-source/live_rawdata_to_azuredbx/sales_kor/20261201/data/a.csv
 ```
 
-> **dev 버킷에는 원래부터 있던 `sources/` 폴더가 있습니다.** 복사본은 `live_rawdata_to_azuredbx/` 아래로만 쓰며,
-> 복사 Lambda·IAM 권한·버킷 정책·보관 규칙·backfill 모두 dev의 `sources/`는 쓰거나 지우지 못하게 막혀 있습니다.
+이 문서는 **AWS를 처음 쓰는 분도 AWS 콘솔(웹 화면)만으로** 설치하고 운영할 수 있게 쓰였습니다. 명령어 입력은 필요 없습니다.
 
 ## 목차
 
-1. [개요](#1-개요)
-2. [저장소 구성](#2-저장소-구성)
-3. [설치 (처음 한 번)](#3-설치-처음-한-번)
-4. [스택 파라미터](#4-스택-파라미터)
-5. [동시 실행 설정](#5-동시-실행-설정)
-6. [메일](#6-메일)
-7. [운영](#7-운영)
-8. [중지 / 재개](#8-중지--재개)
+1. [한눈에 보기](#1-한눈에-보기)
+2. [먼저 알아 둘 용어](#2-먼저-알아-둘-용어)
+3. [처음 설치하기](#3-처음-설치하기)
+4. [메일 읽는 법](#4-메일-읽는-법)
+5. [정기 점검](#5-정기-점검)
+6. [설정 바꾸기](#6-설정-바꾸기)
+7. [잠시 멈추기 / 다시 켜기](#7-잠시-멈추기--다시-켜기)
+8. [문제 해결](#8-문제-해결)
 9. [이전 버전에서 업데이트](#9-이전-버전에서-업데이트)
-10. [테스트](#10-테스트)
-11. [코딩 규칙](#11-코딩-규칙)
-12. [보안](#12-보안)
-13. [제약 사항](#13-제약-사항)
+10. [알아 둘 제약](#10-알아-둘-제약)
+11. [부록: 기술 담당자용](#11-부록-기술-담당자용)
 
 ---
 
-## 1. 개요
+## 1. 한눈에 보기
 
-### 동작 구조
+### 어떤 파일을 복사하나요?
+
+운영 버킷의 `sources/{소스 이름}/{날짜}/data/` 폴더 안에 있는 파일만 복사합니다.
+
+| 운영 버킷의 파일 | 복사? | 이유 |
+|---|:---:|---|
+| `sources/sales_kor/20261201/data/a.csv` | ✅ | 날짜 폴더 안의 `data` 폴더 |
+| `sources/sales_kor/20261202/data/sub/b.csv` | ✅ | `data` 안의 하위 폴더도 포함 |
+| `sources/sales_hybris/20261201/data/c.csv` | ✅ | 다른 소스도 자동 포함 |
+| `sources/sales_kor/20261201/meta/d.csv` | ❌ | `data` 폴더가 아님 |
+| `sources/sales_kor/report.csv` | ❌ | 날짜 폴더 밖 |
+| `sources/sales_kor/latest/data/e.csv` | ❌ | 날짜 폴더가 아님 (날짜는 숫자 8자리 `yyyymmdd`) |
+
+- **날짜 폴더는 미리 정해 두지 않습니다.** `20261201`, `20261202` … 숫자 8자리면 어떤 날짜든 자동으로 복사합니다.
+- **같은 이름의 파일이 이미 있으면 덮어씁니다.**
+- **운영 버킷에서 지운 파일은 개발 버킷에서 지우지 않습니다.**
+- **개발 버킷의 기존 `sources/` 폴더는 절대 건드리지 않습니다.** 복사본은 `live_rawdata_to_azuredbx/` 폴더에만 들어갑니다.
+
+### 어떻게 동작하나요?
 
 ```
-prd 버킷 ──Object Created──▶ EventBridge ──▶ 복사 Lambda ──S3 서버 사이드 복사──▶ dev 버킷
-                                                  │ 재시도 2회 후에도 실패하면 기록
-                                                  ▼
-          10분마다 / 매일 08:00 KST ───────▶ 알림 Lambda ──▶ SNS ──▶ 이메일
+① 운영 버킷에 파일 생성/변경
+② EventBridge가 알아채고 복사 프로그램(Lambda)을 실행
+③ Lambda가 개발 버킷으로 복사 (몇 초)
+④ 실패하면 2번 더 시도 → 그래도 실패하면 기록 → 10분마다 요약 메일
+⑤ 매일 08:00에 하루 결과 메일
 ```
 
-`template.yaml` 하나에 Lambda 코드까지 모두 들어 있습니다. 상시 서버나 DB는 없습니다.
+---
 
-### 복사 규칙
+## 2. 먼저 알아 둘 용어
 
-| | 경로 예시 | 설명 |
+| 용어 | 쉽게 말하면 | 이 프로젝트에서 |
 |---|---|---|
-| ✅ 복사 | `sources/sales_kor/20261201/data/a.csv` | `sources/{소스}/{yyyymmdd}/data/` 아래 파일 |
-| ✅ 복사 | `sources/sales_kor/20261202/data/sub/b.csv` | 다른 날짜 폴더, `data/` 아래 하위 폴더도 포함 |
-| ❌ 제외 | `sources/sales_kor/20261201/meta/c.csv` | `data/` 폴더가 아님 |
-| ❌ 제외 | `sources/sales_kor/report.csv` | 날짜 폴더 밖 |
-| ❌ 제외 | `sources/sales_kor/latest/data/d.csv`, `…/261201/data/…` | 날짜 폴더가 아님 (숫자 8자리만 인정) |
-
-- **날짜 폴더**는 이름을 미리 정해 두지 않고, **숫자 8자리면 어떤 날짜든** 자동으로 잡습니다.
-- **두 단계로 거릅니다**: EventBridge 규칙이 먼저 `sources/*/*/data/*` 형태의 파일만 Lambda로 보내고(대상이 아닌 파일은 Lambda가 실행되지 않음), Lambda가 날짜 8자리·소스 이름을 정확히 확인합니다.
-- **소스**(`sales_kor`, `sales_hybris` …)는 기본적으로 `sources/` 아래 전부이며, 새 소스도 자동 포함됩니다.
-
-### 주요 특징
-
-| 항목 | 동작 |
-|---|---|
-| 복사 시점 | 파일 생성·덮어쓰기 직후 (몇 초 이내) |
-| 덮어쓰기 | dev에 같은 파일이 있으면 덮어씀. 늦게 도착한 옛 이벤트가 최신 파일을 덮지 않도록 ETag로 확인 |
-| 대용량 | S3 안에서 직접 복사 (데이터가 Lambda를 거치지 않음). 파일 하나당 최대 5GB |
-| 많은 파일 | 파일마다 Lambda가 병렬 실행 ([동시 실행 설정](#5-동시-실행-설정) 참고) |
-| 실패 | 자동 재시도 2회 → 실패 기록 → 10분 요약 메일 |
-| 삭제 | prd에서 지운 파일은 dev에 반영하지 않음 |
-| 과거 데이터 | `scripts/backfill.sh`로 일괄 복사 (기본 2023-10-01 ~ 오늘) |
+| **AWS 콘솔** | AWS를 관리하는 웹 화면 | 모든 작업을 여기서 함. 화면 위 검색창에 서비스 이름(S3, Lambda …)을 입력해 이동 |
+| **리전** | AWS 데이터센터 지역 | 화면 오른쪽 위에 표시 (예: 아시아 태평양(서울)). **모든 작업을 운영 버킷과 같은 리전에서** 해야 함 |
+| **S3 / 버킷** | 파일 저장소 / 저장소 하나 | 운영 버킷(복사 원본), 개발 버킷(복사 대상) |
+| **CloudFormation / 스택** | 필요한 것들을 한 번에 만들어 주는 도구 / 그렇게 만든 묶음 | `template.yaml` 파일로 스택 `amzn-s3-prd-to-dev-sync`를 만듦. 지우면 한 번에 정리됨 |
+| **Lambda** | 필요할 때만 실행되는 작은 프로그램 | 복사 프로그램 `amzn-s3-prd-to-dev-sync`, 메일 프로그램 `amzn-s3-prd-to-dev-sync-notify` |
+| **EventBridge** | "이 일이 생기면 저걸 실행해" 규칙 | 파일 생성 시 복사 실행, 10분마다/매일 08시 메일 실행 |
+| **SNS** | 메일 발송 서비스 | 주제 `amzn-s3-prd-to-dev-sync-notify`에 받는 사람 이메일을 등록 |
+| **CloudWatch** | 기록(로그)과 경보를 보는 곳 | 복사 기록 확인, 실패 원인 찾기 |
+| **IAM 역할** | 프로그램에 주는 출입증 | 복사 프로그램은 필요한 폴더만 읽고 쓸 수 있음 |
 
 ---
 
-## 2. 저장소 구성
+## 3. 처음 설치하기
 
-```
-template.yaml                 메인 스택 (복사·알림 Lambda, 스케줄, SNS, 알람)
-deployment/dev.yaml           Git sync 배포 파일 (스택 파라미터 값)
-policies/                     버킷 정책 2개, dev 90일 보관 규칙 (ARN 대신 자리표시자)
-scripts/
-  check.sh                    설정 상태 점검 (읽기 전용)
-  backfill.sh                 과거 데이터 일괄 복사
-  apply-bucket-policies.sh    두 버킷에 정책 적용
-  apply-dev-lifecycle.sh      dev 버킷에 보관 규칙 적용
-tools/test-file-generator.yaml  (테스트용) prd에 주기적으로 파일을 만드는 별도 스택
-tests/                        자동 테스트 (pytest)
-pyproject.toml                코딩 규칙(ruff)·pytest 설정
-.github/workflows/test.yml    push·PR마다 테스트 실행
-```
-
----
-
-## 3. 설치 (처음 한 번)
-
-| 단계 | 작업 | 필수 | 어디서 |
+| 순서 | 할 일 | 필수 | 걸리는 시간 |
 |:---:|---|:---:|---|
-| 0 | 사전 확인 | ● | CloudShell |
-| 1 | prd 버킷 EventBridge 켜기 | ● | S3 콘솔 |
-| 2 | 스택 배포 | ● | CloudFormation |
-| 3 | 메일 받을 사람 등록 | ● | SNS 콘솔 |
-| 4 | 동작 확인 + 상태 점검 | ● | CloudShell |
-| 5 | 버킷 정책 적용 | 권장 | CloudShell |
-| 6 | dev 90일 보관 규칙 | 선택 | CloudShell |
-| 7 | 과거 데이터 복사 | 필요 시 | CloudShell |
-| 8 | 비용 할당 태그 활성화 | 선택 | Billing 콘솔 |
+| 3-1 | 준비 | ● | 5분 |
+| 3-2 | 운영 버킷에서 EventBridge 켜기 | ● | 3분 |
+| 3-3 | 스택 만들기 | ● | 5분 |
+| 3-4 | 메일 받을 사람 등록 | ● | 3분 |
+| 3-5 | 동작 확인 | ● | 5분 |
+| 3-6 | 과거 데이터 복사 | 필요 시 | 데이터 양에 따라 |
+| 3-7 | 버킷 정책 | 선택 | 5분 |
+| 3-8 | 개발 버킷 90일 보관 규칙 | 선택 | 3분 |
+| 3-9 | 비용 확인 설정 | 선택 | 2분 |
 
-스크립트는 **AWS CloudShell**(AWS 콘솔 상단 `>_` 아이콘)에서 실행합니다. bash와 aws CLI가 이미 있고 무료입니다.
+### 3-1. 준비
 
-```bash
-git clone https://github.com/jyeon2yu/amz-s3-sync.git && cd amz-s3-sync
-```
+1. **템플릿 파일 받기**: GitHub 저장소에서 `template.yaml`을 열고 → 오른쪽 위 **Download raw file**(다운로드 아이콘)로 내 PC에 저장합니다.
+2. **리전 확인**: S3 콘솔에서 운영 버킷 이름 옆 **AWS 리전** 열을 확인하고, 화면 오른쪽 위 리전을 같은 것으로 바꿉니다.
+3. **권한 확인**: S3·CloudFormation·Lambda·SNS·EventBridge를 만들고 바꿀 수 있는 계정으로 로그인해야 합니다. 3-3에서 권한 오류가 나면 AWS 관리자에게 요청하세요.
+4. **운영 버킷의 이벤트 알림 설정 담당자 확인**: 운영 버킷의 이벤트 알림을 Terraform 같은 코드로 관리하는 팀이 있다면, 3-2를 콘솔이 아니라 그 팀의 코드에서 해야 합니다. 콘솔에서 바꾸면 다음 코드 배포 때 원래대로 돌아갑니다. 잘 모르면 운영 버킷 담당자에게 물어보세요.
 
-### 3-0. 사전 확인
+### 3-2. 운영 버킷에서 EventBridge 켜기
 
-| 확인 | 방법 | 판단 |
+운영 버킷에는 다른 시스템으로 가는 이벤트 알림이 약 70개 있습니다. **EventBridge를 켜도 이 알림들은 그대로 동작합니다.**
+
+1. S3 콘솔 → 운영 버킷(`amzn-s3-prd-source`) 클릭 → **속성** 탭
+2. 아래로 내려 **이벤트 알림** 영역 제목 옆 숫자(예: `이벤트 알림 (70)`)를 **메모**해 둡니다.
+3. 그 아래 **Amazon EventBridge** 영역 → **편집** → **켜기** → **변경 사항 저장**
+4. 다시 **이벤트 알림** 숫자가 2번에서 메모한 것과 **같은지** 확인합니다.
+
+되돌리려면 같은 곳에서 **끄기**를 누르면 됩니다. 기존 알림에는 영향이 없습니다.
+
+### 3-3. 스택 만들기
+
+1. CloudFormation 콘솔 → **스택 생성** → **새 리소스 사용(표준)**
+2. **기존 템플릿 선택** → **템플릿 파일 업로드** → 3-1에서 받은 `template.yaml` 선택 → **다음**
+3. 아래와 같이 입력 → **다음**
+
+| 입력 칸 | 입력값 | 설명 |
 |---|---|---|
-| prd 이벤트 알림을 IaC가 관리하는지 | 사내 Terraform·CloudFormation 저장소에서 버킷 이름 검색 | IaC가 관리하면 1단계를 **그 코드에서** 해야 함 (Terraform `eventbridge = true`, CloudFormation `EventBridgeConfiguration`). 콘솔에서 켜면 다음 IaC 배포 때 꺼짐 |
-| Lambda 동시 실행 한도 | [5. 동시 실행 설정](#5-동시-실행-설정) 참고 | `SyncMaxConcurrency` 값 결정 |
-| 리전 | prd 버킷 리전 확인 | 스택을 **같은 리전**에 배포해야 이벤트가 전달됨 |
+| 스택 이름 | `amzn-s3-prd-to-dev-sync` | 이 이름으로 프로그램 이름들이 정해짐 |
+| SourceBucket | 운영 버킷 이름 (예: `amzn-s3-prd-source`) | **필수**, 직접 입력 |
+| DestBucket | 개발 버킷 이름 (예: `amzn-s3-dev-source`) | **필수**, 직접 입력. 운영 버킷과 같으면 거부됨 |
+| DestRoot | `live_rawdata_to_azuredbx/` (기본값 그대로) | 개발 버킷에서 복사본이 들어갈 폴더. `sources/`는 거부됨 |
+| SourceNames | `*` (기본값 그대로) | `*` = 모든 소스. 일부만 복사하려면 `sales_kor,sales_hybris`처럼 이름만 |
+| SyncMaxConcurrency | `0` (기본값 그대로) | [6-3](#6-3-동시-실행-수) 참고 |
 
-### 3-1. prd 버킷 EventBridge 켜기
+4. **스택 옵션 구성** 화면은 그대로 두고 **다음**
+5. 맨 아래 **"AWS CloudFormation에서 IAM 리소스를 생성할 수 있음을 승인합니다"** 체크 → **제출**
+6. **이벤트** 탭에서 상태가 **`CREATE_COMPLETE`**가 될 때까지 기다립니다 (2~3분).
+   - `ROLLBACK`이나 `FAILED`가 보이면 [8. 문제 해결](#8-문제-해결)을 보세요.
 
-prd 버킷에는 Lambda로 가는 S3 이벤트 알림이 약 70개 있습니다. **EventBridge를 켜도 이 알림들은 그대로 동작합니다.** S3가 기존 알림과 별도로 EventBridge에도 이벤트를 보낼 뿐입니다.
+### 3-4. 메일 받을 사람 등록
 
-1. **현재 설정 백업** (Lambda ARN·계정 ID가 들어 있으니 GitHub에 올리지 마세요. `.gitignore`로 막혀 있습니다)
-   ```bash
-   aws s3api get-bucket-notification-configuration --bucket amzn-s3-prd-source > prd-notification-backup.json
-   python3 -c "import json; c=json.load(open('prd-notification-backup.json')); print('Lambda 알림 수:', len(c.get('LambdaFunctionConfigurations', [])), '| EventBridge:', 'EventBridgeConfiguration' in c)"
+1. SNS 콘솔 → 왼쪽 **주제** → `amzn-s3-prd-to-dev-sync-notify` 클릭
+2. **구독 생성** → 프로토콜 **이메일** → 엔드포인트에 이메일 주소 → **구독 생성**
+3. 받는 사람에게 "AWS Notification - Subscription Confirmation" 메일이 갑니다. 메일의 **Confirm subscription**을 눌러야 받기 시작합니다.
+4. 여러 명이면 2~3을 사람마다 반복합니다. 빼려면 같은 화면의 **구독** 탭에서 선택 → **삭제**
+
+### 3-5. 동작 확인
+
+테스트 파일 하나를 운영 버킷에 올려 개발 버킷으로 복사되는지 봅니다.
+
+> ⚠️ **먼저 확인**: 운영 버킷에 올린 파일은 기존 다른 시스템(이벤트 알림 70개 중 일부)도 처리할 수 있습니다.
+> S3 콘솔 → 운영 버킷 → 속성 → **이벤트 알림** 표에서 **접두사**와 **접미사** 열을 보고,
+> 아래 테스트 경로(`sources/sales_kor/20991231/data/check.txt`)에 해당하는 알림이 없는지 확인하세요.
+> - 접두사가 비어 있거나 `sources/`, `sources/sales_kor/` 등 테스트 경로의 앞부분과 같고,
+> - 접미사가 비어 있거나 `.txt`이면 → **해당 알림이 실행됩니다.** 확장자나 소스 이름을 바꿔 다시 확인하세요.
+
+1. 내 PC에 `check.txt` 파일을 만듭니다 (내용 아무거나).
+2. S3 콘솔 → 운영 버킷 → `sources` → `sales_kor` 폴더로 이동
+3. **폴더 만들기** → `20991231` → 그 안에 다시 **폴더 만들기** → `data`
+   (먼 미래 날짜를 써서 실제 데이터와 섞이지 않게 합니다)
+4. `data` 폴더에서 **업로드** → `check.txt` → **업로드**
+5. 30초 뒤 개발 버킷 → `live_rawdata_to_azuredbx` → `sales_kor` → `20991231` → `data`에 **`check.txt`가 있으면 성공**입니다.
+6. 확인했으면 운영·개발 버킷 양쪽의 `check.txt`를 선택 → **삭제**
+
+**메일 확인**: Lambda 콘솔 → `amzn-s3-prd-to-dev-sync-notify` → **테스트** 탭 → 이벤트 JSON에 `{"action": "daily_report"}` 입력 → **테스트** → 몇 초 뒤 일일 리포트 메일이 옵니다.
+
+복사가 안 되면 [8. 문제 해결](#8-문제-해결)을 보세요.
+
+### 3-6. 과거 데이터 복사
+
+자동 복사는 설치 **이후에** 생기거나 바뀐 파일만 복사합니다. 그전에 있던 파일은 한 번 복사해 줘야 합니다.
+
+1. Lambda 콘솔 → 복사 프로그램 **`amzn-s3-prd-to-dev-sync`** (이름 뒤에 `-notify`가 없는 것) 클릭
+2. **테스트** 탭 → **새 이벤트 생성** → 이벤트 이름 `backfill`
+3. **이벤트 JSON**을 모두 지우고 아래를 붙여 넣은 뒤, 소스 이름과 날짜를 바꿉니다.
+   ```json
+   {"backfill": {"source": "sales_kor", "start_date": "20231001", "end_date": "20261203"}}
    ```
-2. **켜기**: S3 콘솔 → prd 버킷 → 속성 → 이벤트 알림 → 하단 **Amazon EventBridge → 편집 → 켜기** → 저장
-   > CLI의 `put-bucket-notification-configuration`은 쓰지 마세요. 설정 전체를 덮어써서 기존 알림이 사라질 수 있습니다.
-3. **확인**: 1번과 같은 명령을 다시 실행해 **Lambda 알림 수가 그대로이고** `EventBridge: True`인지 봅니다.
-4. **되돌리기**: 같은 화면에서 EventBridge만 끄면 됩니다. 기존 알림에는 영향이 없습니다.
+   | 항목 | 의미 |
+   |---|---|
+   | `source` | 소스 이름. 모든 소스를 한 번에 하려면 `"*"` |
+   | `start_date`, `end_date` | 복사할 날짜 폴더 범위 (`yyyymmdd`, 양 끝 포함) |
+4. **저장** → **테스트**
+5. 결과(**실행 결과** → **세부 정보**)를 확인합니다.
+   - `{"done": true, "copied": 1234, "failed": 0}` → **끝.** 1,234개를 복사했습니다.
+   - `{"done": false, ..., "next_event": {...}}` → 한 번에 15분까지만 실행되어 **중간에 멈춘 것**입니다.
+     `next_event` 뒤의 `{"backfill": …}` 부분을 그대로 복사해 이벤트 JSON에 붙여 넣고 다시 **테스트**합니다. `"done": true`가 나올 때까지 반복합니다.
+   - `failed`가 0보다 크면 → [8. 문제 해결](#8-문제-해결)의 "과거 데이터 복사에 실패한 파일이 있어요"
+- 이미 복사된 파일도 다시 복사(덮어쓰기)하므로, 여러 번 실행해도 결과는 같습니다.
+- 과거 데이터 복사는 일일 리포트 건수에 포함되지 않습니다.
 
-### 3-2. 스택 배포
+### 3-7. 버킷 정책 (선택)
 
-**A. Git sync (권장)** — `main`에 push하면 자동 배포됩니다.
+운영·개발 버킷과 이 스택이 **같은 AWS 계정**이면 버킷 정책이 없어도 복사가 됩니다. 보안을 더 강화하고 싶을 때만 넣으세요.
 
-1. GitHub → Settings → Applications → **AWS Connector for GitHub** → Configure → Repository access에 `amz-s3-sync` 추가
-2. CloudFormation → 스택 생성(또는 기존 스택 업데이트) → 템플릿 소스 **Git에서 동기화**
+**① 복사 프로그램의 역할 ARN 확인**
+Lambda 콘솔 → `amzn-s3-prd-to-dev-sync` → **구성** 탭 → **권한** → **실행 역할**의 이름 클릭 → 열린 화면 위쪽의 **ARN**을 복사합니다.
+`arn:aws:iam::숫자12자리:role/amzn-s3-prd-to-dev-sync-SyncRole-…` 형태입니다.
+> - **함수 ARN**(`arn:aws:lambda:…:function:…`)을 넣으면 "Invalid principal in policy" 오류가 납니다.
+> - `"*"`를 넣으면 **누구나 읽을 수 있는 공개 정책**이 되어 "퍼블릭 액세스 차단" 오류로 막힙니다. 절대 쓰지 마세요.
 
-| 항목 | 값 |
+**② 운영 버킷 정책**: S3 콘솔 → 운영 버킷 → **권한** 탭 → **버킷 정책** → **편집**
+- 정책이 비어 있으면 아래를 붙여 넣고, `<운영버킷>`과 `<역할ARN>`을 바꿉니다.
+- 이미 정책이 있으면 `"Statement": [` 안에 아래 세 블록(`{ … }`)을 쉼표로 이어 붙입니다. 기존 내용은 지우지 마세요.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::<운영버킷>", "arn:aws:s3:::<운영버킷>/*"],
+      "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+    },
+    {
+      "Sid": "AllowSyncLambdaReadSources",
+      "Effect": "Allow",
+      "Principal": { "AWS": "<역할ARN>" },
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::<운영버킷>/sources/*"
+    },
+    {
+      "Sid": "AllowSyncLambdaListBucket",
+      "Effect": "Allow",
+      "Principal": { "AWS": "<역할ARN>" },
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::<운영버킷>"
+    }
+  ]
+}
+```
+
+**③ 개발 버킷 정책**: 같은 방법으로 개발 버킷에 넣습니다.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Principal": "*",
+      "Action": "s3:*",
+      "Resource": ["arn:aws:s3:::<개발버킷>", "arn:aws:s3:::<개발버킷>/*"],
+      "Condition": { "Bool": { "aws:SecureTransport": "false" } }
+    },
+    {
+      "Sid": "AllowSyncLambdaWriteSources",
+      "Effect": "Allow",
+      "Principal": { "AWS": "<역할ARN>" },
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::<개발버킷>/live_rawdata_to_azuredbx/*"
+    }
+  ]
+}
+```
+
+- `DenyInsecureTransport`는 암호화되지 않은 접속(HTTP)을 막는 규칙입니다. `"Principal": "*"`이지만 **거부(Deny)** 규칙이라 공개 정책이 아닙니다.
+- 스택을 지웠다가 다시 만들면 역할 ARN이 바뀌므로, 정책의 `<역할ARN>`도 새로 바꿔야 합니다.
+
+### 3-8. 개발 버킷 90일 보관 규칙 (선택)
+
+개발 버킷의 복사본을 **복사된 날부터 90일 뒤 자동 삭제**해 저장 비용을 줄입니다.
+
+1. S3 콘솔 → **개발 버킷** → **관리** 탭 → **수명 주기 규칙 생성**
+2. 아래와 같이 입력 → **규칙 생성**
+
+| 항목 | 입력값 |
 |---|---|
-| 연결 | GitHub 연결 (개발자 도구 → 연결에서 "사용 가능" 상태인지 확인) |
-| 리포지토리 / 브랜치 | `jyeon2yu/amz-s3-sync` / `main` |
-| 배포 파일 경로 | `deployment/dev.yaml` |
-| IAM 역할 | 기본 역할 사용 |
-| 풀 리퀘스트에서 댓글 활성화 | **끄기** (public 저장소라 변경 내역이 공개됨) |
+| 수명 주기 규칙 이름 | `sync-expire-90d` |
+| 규칙 범위 선택 | **하나 이상의 필터를 사용하여 이 규칙의 범위 제한** |
+| 접두사 | `live_rawdata_to_azuredbx/` (**반드시 이 값.** 비우거나 `sources/`를 넣으면 개발 버킷의 다른 데이터가 지워짐) |
+| 수명 주기 규칙 작업 | ✅ 객체의 현재 버전 만료 → `90`일<br>✅ 객체의 이전 버전 영구 삭제 → `1`일 (버전 관리를 쓰는 버킷일 때만 보임)<br>✅ 만료된 객체 삭제 마커 또는 완료되지 않은 멀티파트 업로드 삭제 → 완료되지 않은 멀티파트 업로드 삭제 `7`일 |
 
-연결한 뒤에는 파라미터를 `deployment/dev.yaml`에서만 바꾸세요. 콘솔에서 바꾼 값은 다음 push 때 덮어써집니다.
+- 90일은 **개발 버킷에 복사된 날** 기준입니다. 폴더 이름의 날짜와는 관계없습니다.
+- 삭제된 파일은 되돌릴 수 없습니다.
 
-**B. 콘솔 또는 CLI**
+### 3-9. 비용 확인 설정 (선택)
 
-스택 이름 `amzn-s3-prd-to-dev-sync`, 템플릿 `template.yaml`. **`SourceBucket`, `DestBucket`은 기본값이 없으니 직접 입력**하고, 나머지는 기본값을 씁니다.
-
-```bash
-aws cloudformation deploy --template-file template.yaml \
-  --stack-name amzn-s3-prd-to-dev-sync --capabilities CAPABILITY_IAM \
-  --parameter-overrides SourceBucket=amzn-s3-prd-source DestBucket=amzn-s3-dev-source
-```
-
-스택 상태가 `CREATE_COMPLETE` / `UPDATE_COMPLETE`면 성공입니다. 실패하면 이벤트 탭에서 상태가 `*_FAILED`인 줄의 **상태 사유**를 확인하세요.
-
-### 3-3. 메일 받을 사람 등록
-
-SNS 콘솔 → 주제 → `amzn-s3-prd-to-dev-sync-notify` → **구독 생성** → 프로토콜 `이메일`, 엔드포인트에 주소 입력
-
-- 받는 사람이 확인 메일의 **Confirm subscription**을 눌러야 메일을 받기 시작합니다.
-- 여러 명이면 사람마다 구독을 하나씩 만듭니다. 삭제도 같은 화면에서 합니다.
-- 이메일 주소는 저장소에 두지 않습니다.
-
-### 3-4. 동작 확인
-
-> **주의**: prd `sources/` 아래에 올린 테스트 파일은 경로 조건이 맞는 **기존 운영 Lambda 알림도 실행**시킬 수 있습니다.
-> 먼저 3-1의 백업 파일로 테스트할 경로에 걸리는 알림이 없는지 확인하세요.
-
-```bash
-python3 - <<'EOF'
-import json
-key = "sources/sales_kor/20991231/data/check.txt"   # 테스트할 경로
-c = json.load(open("prd-notification-backup.json"))
-for kind in ("LambdaFunctionConfigurations", "QueueConfigurations", "TopicConfigurations"):
-    for n in c.get(kind, []):
-        if not any(e.startswith("s3:ObjectCreated") for e in n.get("Events", [])):
-            continue  # upload only fires ObjectCreated notifications
-        rules = {r["Name"].lower(): r["Value"] for r in n.get("Filter", {}).get("Key", {}).get("FilterRules", [])}
-        if key.startswith(rules.get("prefix", "")) and key.endswith(rules.get("suffix", "")):
-            print("이 경로에 걸리는 알림:", kind, n.get("Id"), rules)
-EOF
-```
-
-아무것도 출력되지 않으면 그 경로로 테스트합니다. 날짜 폴더는 실제 데이터와 섞이지 않도록 먼 미래 날짜 `20991231`을 씁니다.
-
-```bash
-echo "sync check" > check.txt
-aws s3 cp check.txt s3://amzn-s3-prd-source/sources/sales_kor/20991231/data/check.txt
-sleep 30
-aws s3 ls s3://amzn-s3-dev-source/live_rawdata_to_azuredbx/sales_kor/20991231/data/   # check.txt가 보이면 정상
-aws s3 ls s3://amzn-s3-dev-source/sources/sales_kor/20991231/                          # 아무것도 없어야 정상
-
-# 정리
-aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/20991231/data/check.txt
-aws s3 rm s3://amzn-s3-dev-source/live_rawdata_to_azuredbx/sales_kor/20991231/data/check.txt
-```
-
-- **복사되지 않으면**: CloudWatch 로그 `/aws/lambda/amzn-s3-prd-to-dev-sync`와 EventBridge 규칙의 모니터링 탭(`TriggeredRules`, `Invocations`)을 확인합니다.
-- **메일 확인**: Lambda 콘솔 → `amzn-s3-prd-to-dev-sync-notify` → 테스트 이벤트 `{"action": "daily_report"}`로 바로 받아 볼 수 있습니다.
-- **상태 점검**: 마지막으로 `./scripts/check.sh`를 실행해 `FAIL 0개`인지 확인합니다 ([7. 운영](#7-운영) 참고).
-
-### 3-5. 버킷 정책 적용 (권장)
-
-```bash
-./scripts/apply-bucket-policies.sh       # 정책을 보여 주고 버킷마다 yes 입력
-```
-
-| 버킷 | 규칙 | 내용 |
-|---|---|---|
-| prd | `DenyInsecureTransport` | HTTP(비암호화) 접근 차단 |
-| prd | `AllowSyncLambdaReadSources` | 복사 역할에 `sources/*` 읽기 허용 |
-| prd | `AllowSyncLambdaListBucket` | 복사 역할에 목록 조회 허용 (지워진 파일을 403 대신 404로 판별해 오류 없이 건너뜀) |
-| dev | `DenyInsecureTransport` | HTTP(비암호화) 접근 차단 |
-| dev | `AllowSyncLambdaWriteSources` | 복사 역할에 `live_rawdata_to_azuredbx/*` 쓰기만 허용 |
-
-- 정책 파일에는 ARN·계정 ID 대신 자리표시자(`<SYNC_ROLE_ARN>`, `<DEST_ROOT>`)만 있습니다. 스크립트가 실행할 때 스택에서 값을 읽어 메모리에서만 채웁니다.
-- **Principal에는 IAM 역할 ARN**(`arn:aws:iam::…:role/…SyncRole…`)이 들어갑니다.
-  - Lambda 함수 ARN을 넣으면 `Invalid principal in policy` 오류가 납니다.
-  - `"*"`를 넣으면 공개 정책이 되어 퍼블릭 액세스 차단에 막힙니다.
-- 버킷에 기존 정책이 있으면 덮어쓰지 않고 중단합니다. 이때는 S3 콘솔에서 기존 정책에 위 항목을 추가하세요.
-- 같은 AWS 계정이면 `Allow` 규칙 없이도 IAM 역할 권한만으로 복사가 동작합니다 (`Allow` 규칙은 의도 명시용).
-
-### 3-6. dev 90일 보관 규칙 (선택)
-
-```bash
-./scripts/apply-dev-lifecycle.sh         # 규칙을 보여 주고 yes 입력
-```
-
-- dev `live_rawdata_to_azuredbx/` 아래 파일을 **dev에 복사된 날부터 90일** 뒤 영구 삭제합니다 (폴더 이름의 날짜와는 무관).
-- 그 밖의 데이터(dev의 기존 `sources/` 포함)는 건드리지 않습니다. `PREFIX=sources/`로는 실행되지 않게 막혀 있습니다.
-- 버전 관리가 켜져 있으면 이전 버전은 1일 뒤 삭제합니다. 미완료 분할 업로드(backfill이 큰 파일에 사용)는 7일 뒤 정리합니다.
-- 기존 수명 주기 규칙이 있으면 덮어쓰지 않고 중단합니다.
-
-### 3-7. 과거 데이터 복사
-
-자동 복사는 배포 이후에 생기거나 바뀐 파일만 대상이므로, 그전 파일은 한 번 복사합니다.
-
-```bash
-DRY_RUN=1 ./scripts/backfill.sh          # 먼저 대상만 확인
-./scripts/backfill.sh                     # 모든 소스, 20231001 ~ 오늘(KST)
-./scripts/backfill.sh sales_kor           # 특정 소스만
-START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_kor
-```
-
-- **복사 범위**: 복사 Lambda와 같은 규칙입니다. 기간 안의 날짜 폴더(8자리)에서 `data/` 아래만 복사합니다.
-- **설정값 출처**: 버킷 이름과 dev 경로는 스택 파라미터에서 읽습니다. 스택 이름이 다르면 `STACK=<이름>`을 앞에 붙입니다.
-- **다시 실행해도 안전**: 이미 같은 파일은 건너뛰므로 중간에 끊겨도 다시 실행하면 됩니다.
-- **기존 알림에 영향 없음**: S3끼리 직접 복사하므로 prd의 기존 Lambda 알림은 실행되지 않습니다. 일일 리포트 건수에도 포함되지 않습니다.
-
-### 3-8. 비용 할당 태그 활성화 (선택)
-
-Billing 콘솔 → 비용 할당 태그 → `Project`, `Component` 선택 → **활성화** (최대 24시간 뒤부터 집계)
+1. **결제 및 비용 관리** 콘솔 → 왼쪽 **비용 할당 태그** → `Project`, `Component` 체크 → **활성화**
+2. 하루 정도 지나면 **Cost Explorer**에서 필터 **태그 → Project → `amzn-s3-prd-to-dev-sync`**로 이 프로젝트 비용만 볼 수 있습니다.
+   - 버킷 저장 비용은 여기에 포함되지 않습니다(버킷은 이 스택 밖에 있음).
 
 ---
 
-## 4. 스택 파라미터
+## 4. 메일 읽는 법
 
-| 파라미터 | 기본값 | 설명 |
-|---|---|---|
-| `SourceBucket` | (없음, 필수) | prd 버킷 이름. 예: `amzn-s3-prd-source` |
-| `DestBucket` | (없음, 필수) | dev 버킷 이름. 예: `amzn-s3-dev-source`. `SourceBucket`과 같으면 무한 복사가 되므로 거부 |
-| `DestRoot` | `live_rawdata_to_azuredbx/` | dev의 복사 폴더. prd `sources/{소스}/…` → dev `{DestRoot}{소스}/…`. **`sources/`는 거부** |
-| `SourceNames` | `*` | `*`면 모든 소스. 일부만 복사하려면 이름만 콤마로 구분 (`sales_hybris,sales_kor`) |
-| `SyncMaxConcurrency` | `0` | 복사 Lambda 동시 실행 예약 수. `0`은 예약 안 함 → [5. 동시 실행 설정](#5-동시-실행-설정) |
+### 10분 실패 요약 (실패가 있을 때만)
 
-버킷 이름은 바뀔 수 있어 기본값을 두지 않았습니다. 스크립트도 버킷 이름을 스택 파라미터에서 읽으므로, 버킷 이름이 바뀌면 스택 파라미터만 고치면 됩니다.
-
----
-
-## 5. 동시 실행 설정
-
-### 권장값
-
-| 계정 한도 | 권장 `SyncMaxConcurrency` | 이유 |
-|---|---|---|
-| **1000** | **20** | 다른 Lambda가 쓸 980이 남음. 평소 계정 사용량이 수 개 수준이면 영향 없음 |
-| 10 | `0` (예약 안 함) | 0보다 큰 값을 넣으면 배포 실패. Service Quotas에서 1000으로 상향 요청 권장 |
-
-- **설정 방법**: Git sync는 `deployment/dev.yaml`의 `SyncMaxConcurrency`를, 콘솔은 스택 업데이트에서 파라미터를 바꿉니다.
-- **값의 의미**: 예약 동시성은 **상한이면서 보장**입니다. 복사 Lambda는 최대 20개까지만 동시에 실행되고, 다른 Lambda가 바빠도 20개 자리는 항상 확보됩니다.
-- **처리량**: 작은 파일 하나 복사에 약 1초라 20개 동시면 초당 약 20개(시간당 약 7만 개)입니다. 하루 수천 개 수준이면 충분합니다.
-- **조정 범위**: 처리량이 적으면 10도 충분합니다. 50 이상은 S3 요청만 몰리고 얻는 것이 없습니다.
-- **AWS 제약**: AWS는 예약되지 않은 동시성을 최소 100 남기도록 요구합니다.
-
-### 한도와 사용량 확인
-
-| 확인 | 방법 |
-|---|---|
-| 계정 한도 | Service Quotas → AWS Lambda → **Concurrent executions** (적용된 값), 또는 `aws lambda get-account-settings --query AccountLimit` |
-| 실제 사용량 | CloudWatch → 지표 → Lambda → 전체 함수 → `ConcurrentExecutions` (통계: 최대) |
-| 대기 발생 여부 | CloudWatch → Lambda → 복사 함수의 `Throttles` 지표 |
-
-한도는 **리전별**입니다. 스택을 배포한 리전에서 확인하세요.
-
-### 파일이 한꺼번에 많이 들어오면? (예: 100개, 상한 20)
-
-```
-파일 100개 → 이벤트 100개 → Lambda 비동기 대기열
-  ├─ 20개 즉시 실행
-  └─ 80개는 제한에 걸림(스로틀) → 대기열에서 잠시 뒤 자동 재시도 → 자리가 나면 실행
-```
-
-- **처리 방식**: 나머지는 대기했다가 자리가 나는 대로 처리됩니다. 작은 파일 100개는 몇 초 안에 끝납니다.
-- **순서**: 보장되지 않습니다. 다만 ETag 확인 덕분에, 같은 파일이 연달아 바뀌어도 **옛 버전이 최신 파일을 덮어쓰지 않습니다.**
-- **실패 처리**: 대기는 실패로 세지 않습니다. 재시도 2회 횟수에 들어가지 않고 **최대 6시간**까지 다시 시도하므로, 그 안에 처리되면 실패 메일도 오지 않습니다.
-- **상한 조정**: `Throttles`가 가끔 생기는 것은 정상입니다. 계속 높게 나오면 상한을 조금 올립니다.
-
----
-
-## 6. 메일
-
-### 10분 실패 요약
-
-매 10분(:00, :10, … :50)마다 직전 10분 구간을 확인하고, **실패가 있을 때만** 보냅니다.
+10분마다(:00, :10, … :50) 확인해서 **실패가 있을 때만** 옵니다. 실패 후 최대 약 12분 뒤에 도착합니다.
 
 ```
 제목: [S3 Sync] FAILED 3/120
@@ -329,9 +291,16 @@ Billing 콘솔 → 비용 할당 태그 → `Project`, `Component` 선택 → **
 * 에러 유형 : AccessDenied 2건, Timeout 1건
 ```
 
-### 일일 리포트
+| 에러 유형 | 뜻 | 할 일 |
+|---|---|---|
+| `AccessDenied` | 권한 부족 | 버킷 정책·KMS 암호화 설정이 바뀌었는지 확인 |
+| `InvalidRequest` | 대부분 5GB가 넘는 파일 | 기술 담당자에게 [부록](#11-부록-기술-담당자용) 방식으로 복사 요청 |
+| `Timeout` | 15분 안에 못 끝냄 (아주 큰 파일) | 위와 같음 |
+| `NoSuchBucket` | 버킷 이름이 틀리거나 버킷이 없어짐 | 스택 설정의 버킷 이름 확인 |
 
-매일 08:00 KST에 지난 24시간을 보냅니다. 처리 건이 0이어도 보내므로, 복사가 멈춘 것을 알아차릴 수 있습니다.
+어떤 파일이 실패했는지는 [8. 문제 해결](#8-문제-해결)의 "어떤 파일이 실패했는지 알고 싶어요"를 보세요.
+
+### 일일 리포트 (매일 08:00)
 
 ```
 제목: [S3 Sync] Daily report
@@ -342,177 +311,259 @@ Billing 콘솔 → 비용 할당 태그 → `Project`, `Component` 선택 → **
 * 에러 유형 : AccessDenied 1건
 ```
 
-### 참고
+- **`총 0건`인 날이 계속되면** 복사가 멈췄을 수 있습니다. [5. 정기 점검](#5-정기-점검)을 해 보세요.
+- 건수는 복사한 횟수입니다. 같은 파일이 하루에 여러 번 바뀌면 그만큼 셉니다.
+- 메일 제목은 영문, 본문은 한글입니다.
 
-- **파일명**: 메일에는 파일명이 없습니다. 실패한 파일은 [7. 운영](#7-운영)의 조회 쿼리로 확인합니다.
-- **도착 시점**: 실패 메일은 실패 후 최대 약 12분 뒤에 옵니다(로그 수집 지연 때문에 집계 구간을 2분 앞당김). 수천 건이 실패해도 시간당 최대 6통입니다.
-- **건수 기준**: 건수는 복사 횟수입니다. 같은 파일이 여러 번 덮어써지면 그만큼 셉니다.
-- **알람**: 알림 Lambda가 메일을 만들거나 보내지 못하면, CloudWatch 알람 `<스택>-notify-errors`가 같은 수신자에게 영문 메일을 보냅니다.
+### 경보 메일 (영문)
+
+메일 프로그램 자체가 고장 나 리포트를 보내지 못하면, 제목에 `ALARM: "amzn-s3-prd-to-dev-sync-notify-errors"`가 들어간 영문 메일이 같은 사람들에게 옵니다. 기술 담당자에게 알려 주세요.
 
 ---
 
-## 7. 운영
+## 5. 정기 점검
 
-### 상태 점검 (`scripts/check.sh`)
+일주일에 한 번, 또는 설정을 바꾼 뒤에 아래를 확인하세요.
 
-스택 밖에서 손으로 한 설정까지 포함해 현재 상태를 한 번에 확인합니다. **읽기만 하고 아무것도 바꾸지 않으며**, 계정 ID·이메일은 출력하지 않습니다.
+| # | 확인할 곳 | 정상 상태 |
+|:---:|---|---|
+| 1 | CloudFormation → 스택 `amzn-s3-prd-to-dev-sync` | 상태 `CREATE_COMPLETE` 또는 `UPDATE_COMPLETE` |
+| 2 | S3 → 운영 버킷 → 속성 → Amazon EventBridge | **켜짐**. 이벤트 알림 숫자가 설치 때 메모한 것과 같음 (줄었다면 다른 팀 설정이 바뀐 것이니 운영 버킷 담당자에게 알림) |
+| 3 | EventBridge → 규칙 → 이름이 `amzn-s3-prd-to-dev-sync-`로 시작하는 규칙 3개 | 모두 **활성화됨** |
+| 4 | Lambda → `amzn-s3-prd-to-dev-sync` → 구성 → 동시성 | "예약된 동시성"이 **0이 아님** (0이면 멈춘 상태) |
+| 5 | SNS → 주제 `…-notify` → 구독 | 받는 사람마다 상태 **확인됨** ("확인 보류 중"이면 Confirm을 안 누른 것) |
+| 6 | CloudWatch → 경보 → `amzn-s3-prd-to-dev-sync-notify-errors` | 상태 **정상(OK)** 또는 **데이터 부족** |
+| 7 | S3 → 개발 버킷 → 관리 → 수명 주기 규칙 | 접두사가 **`sources/`인 규칙이 없음** (있으면 개발 버킷의 원래 데이터가 지워지고 있으니 즉시 삭제) |
+| 8 | 최근 일일 리포트 메일 | 매일 오고 있고, 건수가 평소 수준 |
 
-```bash
-./scripts/check.sh                     # 기본 스택: amzn-s3-prd-to-dev-sync (다르면 STACK=<이름>)
-```
+---
 
-```
-== prd 버킷 이벤트
-  OK    EventBridge 켜짐
-        기존 Lambda 이벤트 알림: 70개 (이전 점검 결과와 같은지 비교)
-== 복사 Lambda
-  FAIL  스로틀됨 (예약 동시성 0, 복사 중지 상태)
-...
-결과: FAIL 1개, WARN 0개
-```
+## 6. 설정 바꾸기
 
-| 점검 | FAIL (즉시 조치) | WARN (확인 권장) |
+### 6-1. 스택 설정 바꾸는 방법
+
+1. CloudFormation 콘솔 → 스택 `amzn-s3-prd-to-dev-sync` 선택 → **업데이트**
+2. 설정값만 바꿀 때는 **현재 템플릿 사용**, 새 `template.yaml`로 바꿀 때는 **기존 템플릿 교체** → 파일 업로드 → **다음**
+3. 바꿀 칸만 수정 → **다음** → **다음** → IAM 승인 체크 → **제출**
+4. **SourceBucket, DestBucket, DestRoot 칸이 원래 값 그대로인지 꼭 확인**하세요.
+
+| 바꾸고 싶은 것 | 칸 | 예시 |
 |---|---|---|
-| 스택 | 상태가 `*_COMPLETE`가 아님 | |
-| prd 버킷 | EventBridge 꺼짐 (복사가 전혀 안 됨) | |
-| EventBridge 규칙 | 복사 규칙 비활성화 | 메일 규칙 비활성화 |
-| 복사 Lambda | 스로틀됨 (예약 동시성 0) | 예약 동시성이 스택 값과 다름 (콘솔에서 바뀜) |
-| 메일 | 확인된 구독 0개, 알림 오류 알람 `ALARM` | 확인 대기 구독 있음 |
-| 버킷 정책 | | 우리 규칙이 없거나 SyncRole이 바뀜 (스택 재생성 후) |
-| dev 보관 규칙 | **dev `sources/` 대상 규칙이 켜짐** (원본 데이터 삭제 위험) | `live_rawdata_to_azuredbx/` 규칙 없음 |
+| 운영·개발 버킷 이름 | `SourceBucket`, `DestBucket` | 버킷 이름이 바뀌었을 때 |
+| 개발 버킷의 복사 폴더 | `DestRoot` | `live_rawdata_to_azuredbx/` (끝에 `/` 필수, `sources/` 불가) |
+| 일부 소스만 복사 | `SourceNames` | `sales_kor,sales_hybris` (다시 전체로는 `*`) |
+| 동시 실행 수 | `SyncMaxConcurrency` | 아래 6-3 |
 
-- **언제 실행하나**: 설치 직후, 설정을 바꾼 뒤, 담당자가 바뀔 때, 그리고 주기적으로(예: 주 1회) 실행하세요. FAIL이 있으면 종료 코드 1을 돌려줍니다.
-- **필요한 읽기 권한**: `cloudformation:Describe*`, `s3:GetBucketNotification`, `s3:GetBucketPolicy`, `s3:GetLifecycleConfiguration`, `events:DescribeRule`, `lambda:GetFunctionConcurrency`, `sns:ListSubscriptionsByTopic`, `cloudwatch:DescribeAlarms`.
-- **기존 알림 수 추적**: "기존 Lambda 이벤트 알림" 수는 prd의 다른 팀 설정입니다. 갑자기 줄었다면 누군가 알림 설정을 덮어쓴 것이니 확인하세요.
+### 6-2. 메일 받는 사람 바꾸기
 
-### 자주 하는 작업
+SNS 콘솔 → 주제 `amzn-s3-prd-to-dev-sync-notify` → **구독 생성**(추가) 또는 구독 선택 → **삭제**(빼기). 스택 업데이트는 필요 없습니다.
 
-| 할 일 | 방법 |
-|---|---|
-| 실패한 파일 확인 | Logs Insights → `/aws/lambda/amzn-s3-prd-to-dev-sync-notify`<br>`filter status="failed" \| fields @timestamp, key, error, msg \| sort @timestamp desc` |
-| 소스·날짜별 복사 건수 | Logs Insights → `/aws/lambda/amzn-s3-prd-to-dev-sync`<br>`filter status="copied" \| stats count(*) as files by source, folder \| sort source, folder` |
-| 실패 파일 다시 복사 | 원인 해결 후 `START_DATE=<yyyymmdd> END_DATE=<yyyymmdd> ./scripts/backfill.sh <소스>` |
-| 리포트 즉시 보내기 | Lambda 콘솔 → `amzn-s3-prd-to-dev-sync-notify` → 테스트 이벤트 `{"action": "daily_report"}` |
-| 소스 추가·삭제 | `SourceNames=*`면 할 일 없음. 목록을 쓰면 `SourceNames` 변경 후 새 소스는 `backfill.sh <소스>` |
-| 받는 사람 추가·삭제 | SNS 콘솔 → 주제 `amzn-s3-prd-to-dev-sync-notify` → 구독 생성·삭제 |
-| 리소스 한눈에 보기 | Resource Groups & Tag Editor → 저장된 리소스 그룹 `amzn-s3-prd-to-dev-sync` |
-| 비용 보기 | Cost Explorer → 필터 `Tag: Project = amzn-s3-prd-to-dev-sync`, 그룹 `Tag: Component` (`sync`/`notify`) |
-| 스택 삭제 | `aws cloudformation delete-stack --stack-name amzn-s3-prd-to-dev-sync` (버킷·데이터는 유지, 로그는 삭제) |
+### 6-3. 동시 실행 수
 
-S3 저장·요청 비용은 버킷 비용이라 위 태그 집계에 들어가지 않습니다. 필요하면 S3 콘솔에서 버킷에 직접 태그를 붙이세요. CLI `put-bucket-tagging`은 기존 태그를 모두 덮어쓰니 쓰지 마세요.
+복사 프로그램은 파일마다 하나씩 동시에 실행됩니다. `SyncMaxConcurrency`는 **동시에 실행될 수 있는 최대 개수**입니다.
+
+| 값 | 의미 | 언제 |
+|---|---|---|
+| `0` (기본) | 제한 없음. 계정의 공용 여유분을 다른 프로그램과 함께 씀 | 평소 |
+| `20` | 최대 20개까지만 동시에 실행하고, 그 20개 자리는 항상 보장됨 | 파일이 한꺼번에 수천 개씩 몰려 같은 계정의 다른 Lambda가 느려질 때 |
+
+- **20으로 설정하고 파일 100개가 한꺼번에 오면**: 20개가 먼저 처리되고, 나머지 80개는 **자동으로 대기했다가** 자리가 나는 대로 처리됩니다. 작은 파일이면 몇 초면 끝납니다. 대기는 실패로 세지 않고 최대 6시간까지 기다립니다.
+- **처리 순서는 보장되지 않지만**, 같은 파일이 연달아 바뀌어도 옛날 내용이 최신 내용을 덮어쓰지 않도록 되어 있습니다.
+- **0보다 큰 값을 넣기 전에** 계정 한도를 확인하세요: Service Quotas 콘솔 → AWS Lambda → **Concurrent executions**의 "적용된 계정 수준 할당량 값"이 **1000**이면 괜찮습니다. **10**이면 0보다 큰 값을 넣는 순간 스택 업데이트가 실패합니다(같은 화면에서 증가 요청 가능, 무료).
 
 ---
 
-## 8. 중지 / 재개
+## 7. 잠시 멈추기 / 다시 켜기
 
-CloudFormation 스택에는 일시 중지 기능이 없으므로, 복사 Lambda가 실행되지 않게 합니다.
+**스택을 삭제하지 마세요.** 기록이 함께 지워지고, 다시 만들면 버킷 정책도 고쳐야 합니다. 대신 아래처럼 멈춥니다.
 
-| 중지 기간 | 중지 | 재개 | 중지 중 생긴 파일 |
-|---|---|---|---|
-| **몇 시간 이내** (권장) | Lambda 콘솔 → `amzn-s3-prd-to-dev-sync` → **스로틀** | 구성 → 동시성 → 편집 → 원래 값으로 (`SyncMaxConcurrency` 값 또는 "예약되지 않은 계정 동시성 사용") | 대기열에 쌓였다가 **재개 후 자동 복사**. 6시간을 넘긴 것은 실패로 기록됨 → backfill |
-| **오래** | EventBridge 콘솔 → 규칙 `…-ObjectCreatedRule-…` → **비활성화** | 같은 규칙 → **활성화** | 쌓이지 않고 사라짐 → 재개 후 **반드시** `START_DATE=<중지 시작일> ./scripts/backfill.sh` |
+| | 몇 시간만 멈출 때 (권장) | 오래 멈출 때 |
+|---|---|---|
+| **멈추기** | Lambda → `amzn-s3-prd-to-dev-sync` → 오른쪽 위 **스로틀** | EventBridge → 규칙 → `amzn-s3-prd-to-dev-sync-ObjectCreatedRule-…` → **비활성화** |
+| **다시 켜기** | 같은 함수 → **구성** → **동시성** → **편집** → **예약되지 않은 계정 동시성 사용**(또는 원래 `SyncMaxConcurrency` 값) → 저장 | 같은 규칙 → **활성화** |
+| **멈춘 동안 생긴 파일** | 대기했다가 **다시 켜면 자동 복사**. 단 6시간이 넘은 것은 실패 메일로 알려 줌 → [3-6](#3-6-과거-데이터-복사)으로 복사 | **자동 복사 안 됨** → 다시 켠 뒤 [3-6](#3-6-과거-데이터-복사)으로 멈춘 기간을 복사 |
 
-- **상태 확인**: 중지·재개 후 `./scripts/check.sh`를 실행하면 중지 상태(스로틀, 규칙 비활성화)가 FAIL/WARN으로 보입니다. 재개 후에는 `FAIL 0개`인지 확인하세요.
-- **메일도 멈추려면**: 규칙 `…-DailyReportRule-…`과 `…-FailureDigestRule-…`도 비활성화합니다. 리포트를 켜 두면 중지 기간에 `총 0건`으로 와서 멈춘 상태를 확인할 수 있습니다.
-- **하지 말 것**
-  - **스택 삭제**: 로그가 지워지고, 다시 만들면 역할 ARN이 바뀌어 버킷 정책도 다시 고쳐야 합니다.
-  - **prd 버킷의 EventBridge 끄기**: 같은 버킷 이벤트를 쓰는 다른 규칙까지 멈출 수 있습니다.
-- **중지 중 스택 업데이트 금지**: 콘솔에서 바꾼 설정은 스택 밖의 변경이라, 업데이트하면 템플릿 값으로 돌아가 다시 켜질 수 있습니다. Git sync를 쓰면 중지 기간에 `main`에 push하지 마세요.
+- **메일도 멈추려면**: EventBridge 규칙 `…-DailyReportRule-…`, `…-FailureDigestRule-…`도 비활성화합니다. 일일 리포트를 켜 두면 `총 0건`으로 와서 멈춘 상태를 확인할 수 있습니다.
+- **운영 버킷의 EventBridge 설정(3-2)은 끄지 마세요.** 다른 시스템도 쓰고 있을 수 있습니다.
+- **멈춘 동안에는 스택을 업데이트하지 마세요.** 업데이트하면 멈춘 설정이 풀릴 수 있습니다.
+
+---
+
+## 8. 문제 해결
+
+<details>
+<summary><b>파일이 복사되지 않아요</b></summary>
+
+1. 파일 경로가 [복사 규칙](#어떤-파일을-복사하나요)에 맞는지 확인합니다 (날짜 8자리 폴더 안의 `data` 폴더).
+2. [5. 정기 점검](#5-정기-점검)의 2~4번(EventBridge 켜짐, 규칙 활성화, 스로틀 아님)을 확인합니다.
+3. EventBridge → 규칙 → `…-ObjectCreatedRule-…` → **모니터링** 탭: 파일을 올린 시각에 `TriggeredRules`가 0이면 이벤트가 오지 않은 것(2번 확인), 값이 있으면 4번으로.
+4. CloudWatch → **로그 그룹** → `/aws/lambda/amzn-s3-prd-to-dev-sync` → 최근 로그 스트림을 열어 `skip`이나 오류 메시지를 확인합니다.
+   - `skip (not a target path)`: 경로가 복사 규칙에 맞지 않음
+   - `skip (deleted)`: 복사 전에 원본이 지워짐
+</details>
+
+<details>
+<summary><b>어떤 파일이 실패했는지 알고 싶어요</b></summary>
+
+1. CloudWatch → 왼쪽 **Logs Insights**
+2. 로그 그룹에서 `/aws/lambda/amzn-s3-prd-to-dev-sync-notify` 선택
+3. 쿼리 칸에 아래를 붙여 넣고 기간을 고른 뒤 **쿼리 실행**
+   ```
+   filter status="failed" | fields @timestamp, key, error, msg | sort @timestamp desc
+   ```
+4. `key`가 실패한 파일, `msg`가 자세한 원인입니다. 원인을 해결한 뒤 [3-6](#3-6-과거-데이터-복사)으로 그 날짜를 다시 복사합니다.
+
+소스·날짜별 복사 건수가 궁금하면 로그 그룹 `/aws/lambda/amzn-s3-prd-to-dev-sync`에서:
+```
+filter status="copied" | stats count(*) as files by source, folder | sort source, folder
+```
+</details>
+
+<details>
+<summary><b>과거 데이터 복사에 실패한 파일이 있어요 (failed가 0보다 큼)</b></summary>
+
+CloudWatch → Logs Insights → 로그 그룹 `/aws/lambda/amzn-s3-prd-to-dev-sync` →
+```
+filter status="backfill_failed" | fields @timestamp, key, error | sort @timestamp desc
+```
+`error`가 `InvalidRequest`면 대부분 5GB가 넘는 파일입니다. 기술 담당자에게 [부록](#11-부록-기술-담당자용)의 방법으로 복사를 요청하세요.
+</details>
+
+<details>
+<summary><b>메일이 안 와요</b></summary>
+
+1. SNS → 주제 `…-notify` → **구독**: 상태가 "확인 보류 중"이면 받는 사람이 확인 메일의 **Confirm subscription**을 누르지 않은 것입니다. 스팸함도 확인하세요.
+2. 실패 요약 메일은 **실패가 있을 때만** 옵니다. 일일 리포트는 매일 08:00에 옵니다.
+3. EventBridge 규칙 `…-DailyReportRule-…`이 **활성화됨**인지 확인합니다.
+4. Lambda → `…-notify` → 테스트 탭에서 `{"action": "daily_report"}`로 **테스트** → 오류가 나면 그 메시지를 기술 담당자에게 전달하세요.
+</details>
+
+<details>
+<summary><b>스택 생성/업데이트가 실패했어요 (ROLLBACK)</b></summary>
+
+1. CloudFormation → 스택 → **이벤트** 탭에서 상태가 `CREATE_FAILED` 또는 `UPDATE_FAILED`인 줄의 **상태 사유**를 읽습니다. 롤백이 끝나면 오른쪽 위 **근본 원인 보기**도 쓸 수 있습니다.
+2. 자주 나오는 원인:
+   | 상태 사유에 이런 말이 있으면 | 원인 | 해결 |
+   |---|---|---|
+   | `ReservedConcurrentExecutions`, `UnreservedConcurrentExecution` | 동시 실행 한도 부족 | `SyncMaxConcurrency`를 `0`으로 ([6-3](#6-3-동시-실행-수)) |
+   | `SourceBucket and DestBucket must be different` | 두 버킷 이름이 같음 | 버킷 이름 확인 |
+   | `DestRoot must not be sources/` | 복사 폴더를 `sources/`로 입력 | `live_rawdata_to_azuredbx/`로 |
+   | `not authorized`, `AccessDenied` | 로그인한 계정의 권한 부족 | AWS 관리자에게 권한 요청 |
+   | `already exists` | 같은 이름의 프로그램·역할이 이미 있음 | 스택 이름을 바꾸거나 기존 것 정리 |
+3. 실패한 **새 스택**(`ROLLBACK_COMPLETE`)은 업데이트할 수 없으니 삭제하고 다시 만듭니다.
+</details>
+
+<details>
+<summary><b>버킷 정책 저장 오류: "Invalid principal" / "퍼블릭 액세스 차단"</b></summary>
+
+- `Invalid principal in policy`: Principal에 **Lambda 함수 ARN**을 넣은 경우입니다. [3-7](#3-7-버킷-정책-선택)의 ①처럼 **역할 ARN**(`arn:aws:iam::…:role/…`)을 넣으세요.
+- `public policies are prevented by the BlockPublicPolicy setting`: `Allow` 규칙의 Principal을 `"*"`로 넣어 **누구나 읽을 수 있는 정책**이 된 경우입니다. 역할 ARN으로 바꾸세요. **퍼블릭 액세스 차단 설정은 끄지 마세요.**
+- `s3:PutBucketPolicy` 권한 오류: 로그인한 계정에 정책 수정 권한이 없습니다. AWS 관리자에게 요청하세요.
+</details>
+
+<details>
+<summary><b>파라미터 설명의 한글이 ??로 보여요</b></summary>
+
+`template.yaml`은 영어로만 작성되어 있어 이 문제가 생기지 않습니다. 직접 한글을 넣어 수정한 파일이라면 GitHub의 원본 파일을 다시 받아 쓰세요.
+</details>
 
 ---
 
 ## 9. 이전 버전에서 업데이트
 
-### dev `sources/`로 복사하던 버전 (`DestPrefix` 파라미터가 있던 버전)
+예전 버전을 설치해 둔 경우에만 해당합니다.
 
-1. **이전 보관 규칙부터 삭제**: 이전 규칙 `sync-sources-expire-90d`는 dev의 `sources/`를 대상으로 해서 원래 데이터를 지웁니다.
-   ```bash
-   aws s3api get-bucket-lifecycle-configuration --bucket amzn-s3-dev-source --query "Rules[].[ID,Status,Filter.Prefix]" --output table
-   ```
-   `sources/`로 된 `sync-sources-*` 규칙이 있으면 S3 콘솔 → dev 버킷 → 관리 탭에서 삭제합니다. 다른 규칙은 건드리지 마세요.
-2. **덮어쓴 파일 확인**: Logs Insights → `/aws/lambda/amzn-s3-prd-to-dev-sync` → `filter status="copied" | fields @timestamp, key`로, 그동안 dev `sources/`에 복사된 경로를 확인합니다. 버전 관리가 켜져 있으면 이전 버전을 되살릴 수 있습니다.
-3. 아래 "dev 폴더 이름 변경"의 2~4단계를 진행합니다.
+**개발 버킷의 `sources/`로 복사하던 버전** (스택 설정에 `DestPrefix` 칸이 있던 버전)
+1. **가장 먼저**: S3 → 개발 버킷 → **관리** → 수명 주기 규칙에 접두사가 `sources/`인 `sync-sources-…` 규칙이 있으면 **삭제**합니다. 이 규칙은 개발 버킷의 원래 데이터를 지웁니다.
+2. 그동안 개발 버킷 `sources/`에 복사된 파일이 원래 파일을 덮어썼을 수 있습니다. 기술 담당자와 확인하세요 (버전 관리가 켜져 있으면 되살릴 수 있음).
+3. 아래 "복사 폴더 이름 변경" 순서를 따릅니다.
 
-### dev 폴더 이름 변경 (`inbound_source/` 등 → `live_rawdata_to_azuredbx/`)
-
-1. **스택 업데이트**: `DestRoot`가 `live_rawdata_to_azuredbx/`인지 확인합니다. 콘솔은 이전 값을 그대로 두는 경우가 있습니다.
-2. **dev 버킷 정책** (적용했다면): `AllowSyncLambdaWriteSources`의 Resource를 `arn:aws:s3:::<dev버킷>/live_rawdata_to_azuredbx/*`로 바꿉니다.
-3. **보관 규칙** (적용했다면): 이전 폴더 대상 규칙을 지우고 `./scripts/apply-dev-lifecycle.sh`로 다시 적용합니다.
-4. **이전 폴더 데이터**: 자동으로 옮겨지지 않습니다. `aws s3 sync s3://<dev버킷>/<이전폴더>/ s3://<dev버킷>/live_rawdata_to_azuredbx/`로 옮기거나, backfill로 prd에서 다시 복사합니다.
-5. **확인**: [3-4. 동작 확인](#3-4-동작-확인)으로 새 경로를 확인합니다.
+**복사 폴더 이름 변경** (`inbound_source/` 등 → `live_rawdata_to_azuredbx/`)
+1. 새 `template.yaml`로 [스택 업데이트](#6-1-스택-설정-바꾸는-방법) → `DestRoot`가 `live_rawdata_to_azuredbx/`인지 확인
+2. 개발 버킷 정책을 넣었다면 `AllowSyncLambdaWriteSources`의 Resource를 `…/live_rawdata_to_azuredbx/*`로 수정
+3. 90일 보관 규칙을 넣었다면 이전 폴더 규칙을 지우고 [3-8](#3-8-개발-버킷-90일-보관-규칙-선택)로 다시 만들기
+4. 이전 폴더의 파일은 자동으로 옮겨지지 않습니다. [3-6](#3-6-과거-데이터-복사)으로 운영 버킷에서 다시 복사합니다.
+5. [3-5](#3-5-동작-확인)로 새 폴더에 복사되는지 확인
 
 ---
 
-## 10. 테스트
+## 10. 알아 둘 제약
 
-### 자동 테스트
+| 제약 | 설명 |
+|---|---|
+| 파일 하나당 최대 5GB | 넘는 파일은 실패 메일에 `InvalidRequest`로 나옵니다. 기술 담당자가 [부록](#11-부록-기술-담당자용)의 방법으로 복사해야 합니다 |
+| 삭제는 반영 안 됨 | 운영 버킷에서 지운 파일이 개발 버킷에는 남습니다 (90일 보관 규칙을 쓰면 90일 뒤 정리) |
+| 새 소스 자동 복사 | `SourceNames`가 `*`이면 운영 버킷에 새로 생긴 소스도 검토 없이 개발 버킷으로 복사됩니다. 민감한 데이터가 생길 수 있으면 이름을 지정하세요 |
+| 같은 리전 | 스택은 운영 버킷과 같은 리전에 만들어야 합니다 |
+| KMS 암호화 버킷 | 버킷이 KMS 키로 암호화되어 있으면 추가 권한이 필요합니다. 기술 담당자에게 문의하세요 |
+| 메일 건수 | 같은 이벤트가 드물게 두 번 전달되면 1건이 더 세어질 수 있습니다(복사 결과는 같음) |
 
-AWS에 접속하지 않습니다. S3는 moto로, Logs Insights와 메일 발송은 가짜 객체로 대체하며, `template.yaml`의 Lambda 코드를 그대로 꺼내 실행합니다.
+---
+
+## 11. 부록: 기술 담당자용
+
+<details>
+<summary><b>저장소 구성</b></summary>
+
+```
+template.yaml                   메인 스택 (복사·알림 Lambda 코드 포함, 영문 전용)
+deployment/dev.yaml             CloudFormation Git sync 배포 파일
+policies/                       버킷 정책 2개, 개발 버킷 보관 규칙 (ARN 대신 자리표시자)
+scripts/
+  check.sh                      상태 점검 (읽기 전용, "5. 정기 점검"의 CLI 버전)
+  backfill.sh                   과거 데이터 복사 CLI 버전 (5GB 초과 파일도 복사 가능)
+  apply-bucket-policies.sh      두 버킷에 정책 적용 (역할 ARN 자동 입력)
+  apply-dev-lifecycle.sh        개발 버킷 보관 규칙 적용
+tools/test-file-generator.yaml  (테스트용) 운영 버킷에 주기적으로 test_*.csv를 만드는 별도 스택
+tests/                          자동 테스트 (pytest), pyproject.toml: ruff·pytest 설정
+```
+</details>
+
+<details>
+<summary><b>CLI 스크립트 (CloudShell)</b></summary>
+
+AWS 콘솔 위쪽 `>_` 아이콘(CloudShell)에서 실행합니다. 모든 스크립트는 스택 파라미터에서 버킷 이름을 읽습니다(스택 이름이 다르면 `STACK=<이름>`).
+
+```bash
+git clone https://github.com/jyeon2yu/amz-s3-sync.git && cd amz-s3-sync
+./scripts/check.sh                                  # 상태 점검 (FAIL이 있으면 종료 코드 1)
+DRY_RUN=1 ./scripts/backfill.sh sales_kor           # 과거 데이터 복사 대상 확인
+START_DATE=20231001 ./scripts/backfill.sh sales_kor # 실제 복사 (aws s3 sync: 5GB 초과도 분할 복사)
+./scripts/apply-bucket-policies.sh                  # 버킷 정책 적용 (기존 정책이 있으면 중단)
+./scripts/apply-dev-lifecycle.sh                    # 보관 규칙 적용 (기존 규칙이 있으면 중단)
+```
+</details>
+
+<details>
+<summary><b>구조와 동작 세부</b></summary>
+
+- **리소스(16개)**: 복사 Lambda·역할·로그 그룹·재시도 설정(2회, 실패 시 알림 Lambda로 전달)·S3 이벤트 규칙·호출 권한, 알림 Lambda·역할·로그 그룹·SNS 주제·08시 규칙·10분 규칙(+호출 권한 2개), 알림 오류 알람, 리소스 그룹.
+- **두 단계 필터**: EventBridge 규칙이 `sources/*/*/data/*`만 Lambda로 보내고, Lambda가 날짜 8자리·소스 이름을 정규식으로 다시 확인합니다.
+- **덮어쓰기 경쟁 방지**: 이벤트의 ETag로 `CopySourceIfMatch` 복사 → 늦게 도착한 옛 이벤트는 412로 건너뜀.
+- **지워진 파일**: 복사 역할에 `s3:ListBucket`이 있어 `NoSuchKey`로 판별해 건너뜀(실패로 세지 않음).
+- **메일 집계**: 복사 로그(`status="copied"`)와 실패 로그(`status="failed"`)를 Logs Insights로 집계. 10분 요약은 스케줄 시각 기준 직전 10분(2분 앞당김).
+- **backfill (Lambda)**: `ListObjectsV2`(200개씩) → 16개 병렬 `CopyObject`. 남은 시간이 90초 미만이면 `next_event`(`start_after` 포함)를 반환.
+- **권한(최소)**: 복사 역할 = 운영 `sources/*` 읽기, 운영 버킷 목록 조회, 개발 `{DestRoot}*` 쓰기, 로그, 알림 Lambda 호출. 알림 역할 = SNS 발행, 로그 조회·쓰기.
+- **Git sync**: CloudFormation → 스택 → Git 동기화로 `deployment/dev.yaml`을 연결하면 `main` push가 곧 배포입니다. PR 댓글은 끄고, `main` 브랜치 보호(직접 push 금지, PR·`test` 통과 필수)를 설정하세요.
+</details>
+
+<details>
+<summary><b>테스트·코딩 규칙</b></summary>
 
 ```bash
 pip install -r requirements-dev.txt
-ruff check tests
-cfn-lint template.yaml tools/test-file-generator.yaml
-pytest
+ruff check tests && cfn-lint template.yaml tools/test-file-generator.yaml && pytest
 ```
 
-| 파일 | 검증 내용 |
-|---|---|
-| `tests/test_sync.py` | 복사 대상 경로, `+`·`%`·공백·한글 파일명, 지워진 파일 건너뛰기, 권한 오류 재시도, 덮어쓰기 경쟁, `CopyObject` 한 번만 호출, 원본 태그 미조회 |
-| `tests/test_notify.py` | 실패 시 기록만 함, 메일 형식(글자 단위), 10분 스케줄과 집계 구간 일치, 메일 제목 영문 |
-| `tests/test_template.py` | 리소스 목록 고정, EventBridge 경로 필터(Lambda 규칙보다 넓고 `data/` 밖은 차단), 템플릿 영문 전용, 입력값 검증, 최소 권한, 정책·배포 파일에 계정 ID·키·이메일 없음 |
-| `tests/test_scripts.py` | backfill 날짜 필터, 정책·보관 규칙 스크립트의 안전장치, 상태 점검의 FAIL/WARN 판정과 민감 정보 미출력 |
-| `tests/test_code_style.py` | 템플릿 안 Lambda 코드의 코딩 규칙 (`ruff`, snake_case, 한 글자 이름 금지, 분할 복사 미사용) |
+- AWS에 접속하지 않습니다 (S3는 moto, Logs Insights·SNS는 가짜 객체). `template.yaml`의 Lambda 코드를 그대로 꺼내 실행합니다.
+- GitHub Actions가 push·PR마다 실행합니다 (읽기 권한만, Action은 커밋 SHA 고정).
+- **코딩 규칙**: PEP 8, 120자, 변수·함수 `snake_case`, 상수 `UPPER_SNAKE_CASE`, 한 글자 이름 금지. 템플릿 안 코드는 `tests/test_code_style.py`가 검사하고, 한글은 유니코드 이스케이프로 씁니다. 코드를 고치면 테스트도 함께 고칩니다.
+</details>
 
-GitHub Actions가 `main` push와 PR마다 위 검사를 실행합니다. 워크플로는 읽기 권한만 갖고 AWS 인증 정보를 쓰지 않으며, Action은 커밋 SHA로 고정되어 있습니다.
+<details>
+<summary><b>보안</b></summary>
 
-### 실제 환경 테스트 (`tools/test-file-generator.yaml`)
-
-별도 스택으로 배포하면, 작은 Lambda가 주기적으로 prd에 CSV 파일을 만듭니다.
-
-```
-s3://<SourceBucket>/sources/sales_kor/<오늘 yyyymmdd>/data/test_<HHMMSS>.csv
-```
-
-- **파라미터**: `TestSource`(기본 `sales_kor`), `IntervalMinutes`(기본 15), `FileSizeKB`(기본 10, `10240`이면 10MB)
-- **쓰기 범위**: `test_`로 시작하는 파일만 쓸 수 있어 실제 데이터를 덮어쓰지 않습니다. Git sync 배포에는 포함되지 않습니다.
-- **주의**: 기존 운영 Lambda 알림도 실행될 수 있습니다. 배포 전에 [3-4](#3-4-동작-확인)의 경로 검사로 `sources/sales_kor/20261201/data/test_000000.csv`를 확인하고, 걸리면 `TestSource`를 `sales_test` 같은 다른 이름으로 바꾸세요.
-- **정리**: 테스트가 끝나면 스택을 삭제하고 `test_` 파일만 지웁니다. `--dryrun` 결과에 `test_`로 시작하지 않는 파일이 있으면 실행하지 마세요.
-  ```bash
-  aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "*/data/test_*" --dryrun
-  aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "*/data/test_*"
-  aws s3 rm s3://amzn-s3-dev-source/live_rawdata_to_azuredbx/sales_kor/ --recursive --exclude "*" --include "*/data/test_*"
-  ```
-
----
-
-## 11. 코딩 규칙
-
-- **스타일**: PEP 8, 한 줄 120자까지. `ruff`가 `pyproject.toml` 설정으로 검사합니다.
-- **이름**: 변수·함수는 `snake_case`, 모듈 상수는 `UPPER_SNAKE_CASE`. 한 글자 이름(`m`, `d`, `e` 등)은 쓰지 않습니다(`_` 제외).
-- **템플릿 안 Lambda 코드**: 같은 규칙을 따르며 `tests/test_code_style.py`가 검사합니다. 템플릿은 영문 전용이라 한글 문구는 유니코드 이스케이프로 씁니다.
-- **변경 절차**: 코드를 고치면 테스트도 함께 고치거나 추가하고, GitHub Actions(`test`)가 통과한 뒤 `main`에 반영합니다.
-
----
-
-## 12. 보안
-
-- **public 저장소**: 비밀번호, Access Key, 토큰, 실제 이메일, AWS 계정 ID를 커밋하지 마세요. 값이 채워진 정책 파일, 알림 설정 백업, `.env`, 키 파일은 `.gitignore`로 막혀 있습니다.
-- **AWS 인증**: Access Key를 파일에 저장하지 말고 CloudShell이나 IAM Identity Center(SSO)를 쓰세요.
-- **최소 권한**: 복사 역할은 prd `sources/*` 읽기와 목록 조회, dev `live_rawdata_to_azuredbx/*` 쓰기만 할 수 있습니다.
-- **GitHub 설정**: Settings → Code security에서 **Secret scanning**, **Push protection**을 켜세요.
-- **`main` 브랜치 보호**: Git sync에서는 `main` push가 곧 운영 계정 배포입니다. Settings → Branches에서 직접 push 금지, PR 필수, `test` 통과 필수로 설정하세요.
-- **스크린샷 공유**: AWS 콘솔 오류 화면에는 계정 ID와 사용자 이름이 보이는 경우가 많습니다. 외부에 공유할 때 가리세요.
-
----
-
-## 13. 제약 사항
-
-| 항목 | 내용 | 대응 |
-|---|---|---|
-| 파일 크기 | 복사 Lambda는 분할 복사 없이 `CopyObject` 한 번만 호출 → **파일당 최대 5GB** | 넘는 파일은 실패 메일에 잡힘 → `backfill.sh`로 복사 (aws CLI가 분할 복사) |
-| 삭제 | prd에서 지운 파일은 dev에 반영되지 않음 | 필요하면 dev에서 직접 삭제하거나 90일 보관 규칙 사용 |
-| 데이터 관리 | `SourceNames=*`면 prd의 새 소스가 검토 없이 dev로 복사됨 | 민감한 소스가 생길 수 있으면 이름 목록 사용 |
-| KMS 암호화 | 버킷이 SSE-KMS면 복사 역할에 KMS 권한 필요 | 해당 키에 `kms:Decrypt`(prd), `kms:GenerateDataKey`(dev) 추가 |
-| 계정·리전 | prd 버킷과 스택은 같은 리전이어야 함 | dev 버킷이 다른 계정이면 dev 버킷 정책의 쓰기 허용이 필수 |
-| 템플릿 문자 | `template.yaml`은 영문(ASCII)만 사용 (업로드 시 한글이 `??`로 깨진 적 있음) | 한글은 유니코드 이스케이프로 작성 |
+- 공개 저장소입니다. 비밀번호·Access Key·토큰·실제 이메일·AWS 계정 ID를 커밋하지 마세요. 값이 채워진 정책 파일, 알림 설정 백업, `.env`, 키 파일은 `.gitignore`로 막혀 있습니다.
+- AWS 콘솔 오류 화면에는 계정 ID와 사용자 이름이 보이는 경우가 많습니다. 캡처를 공유할 때 가리세요.
+- GitHub Settings → Code security에서 Secret scanning과 Push protection을 켜세요.
+</details>

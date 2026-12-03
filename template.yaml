@@ -70,16 +70,22 @@ Resources:
           DEST_BUCKET: !Ref DestBucket
           DEST_ROOT: !Ref DestRoot
           SOURCE_NAMES: !Ref SourceNames
+          SOURCE_BUCKET: !Ref SourceBucket
       Code:
         ZipFile: |
           """Sync Lambda: copy prd sources/{name}/{yyyymmdd}/data/... to {DEST_ROOT}{name}/{yyyymmdd}/data/... (S3 server-side).
 
-          Triggered by EventBridge "Object Created" events (new objects and overwrites) of the source bucket.
+          - EventBridge "Object Created" events (new objects and overwrites): copy that one file.
+          - Backfill, started from the Lambda console test tab with
+              {"backfill": {"source": "sales_kor", "start_date": "20231001", "end_date": "20261203"}}
+            copies (overwrites) every matching file in the date range. When the 15-min limit gets close it stops
+            and returns "next_event": run that as the next test event to continue.
           """
           import json
           import logging
           import os
           import re
+          from concurrent.futures import ThreadPoolExecutor
 
           import boto3
           from botocore.exceptions import ClientError
@@ -88,6 +94,7 @@ Resources:
           logger.setLevel(logging.INFO)
           s3_client = boto3.client("s3")
 
+          SOURCE_BUCKET = os.environ["SOURCE_BUCKET"]
           DEST_BUCKET = os.environ["DEST_BUCKET"]
           DEST_ROOT = os.environ["DEST_ROOT"]  # sources/{name}/... -> {DEST_ROOT}{name}/...
           if not DEST_ROOT.endswith("/") or DEST_ROOT == "sources/":
@@ -98,6 +105,11 @@ Resources:
           # Files under sources/{name}/{yyyymmdd}/data/ (any depth below data/).
           # The date folder is matched dynamically (any 8 digits); group 1 = source name, group 2 = date folder.
           TARGET_KEY_PATTERN = re.compile(r"^sources/(%s)/(\d{8})/data/.*[^/]$" % SOURCE_NAME_PATTERN)
+
+          BACKFILL_WORKERS = 16  # parallel copies within one backfill run
+          BACKFILL_PAGE_SIZE = 200  # keys listed per page; the time limit is checked after each page
+          BACKFILL_STOP_MS = 90 * 1000  # stop when less than this is left, so the result can still be returned
+          DATE_PATTERN = re.compile(r"^\d{8}$")
 
           # Multipart copy is intentionally not used: one CopyObject per file (max 5 GB per file).
           # from boto3.s3.transfer import TransferConfig
@@ -118,7 +130,48 @@ Resources:
                                 "key": source_key}, ensure_ascii=False))
 
 
+          def backfill_file(source_key):
+              try:
+                  s3_client.copy_object(Bucket=DEST_BUCKET, Key=DEST_ROOT + source_key[len("sources/"):],
+                                        CopySource={"Bucket": SOURCE_BUCKET, "Key": source_key},
+                                        TaggingDirective="REPLACE")
+                  return True
+              except ClientError as error:
+                  print(json.dumps({"status": "backfill_failed", "key": source_key,
+                                    "error": error.response["Error"]["Code"]}, ensure_ascii=False))
+                  return False
+
+
+          def run_backfill(options, context):
+              source = options.get("source", "*")
+              start_date = options.get("start_date", "20231001")
+              end_date = options.get("end_date", "99991231")
+              if "/" in source or not DATE_PATTERN.match(start_date) or not DATE_PATTERN.match(end_date):
+                  raise ValueError("source must be a name or *, start_date/end_date must be yyyymmdd")
+              prefix = "sources/" if source == "*" else "sources/%s/" % source
+              start_after = options.get("start_after") or ("" if source == "*" else prefix + start_date)
+              copied_count = failed_count = 0
+              pages = s3_client.get_paginator("list_objects_v2").paginate(
+                  Bucket=SOURCE_BUCKET, Prefix=prefix, StartAfter=start_after,
+                  PaginationConfig={"PageSize": BACKFILL_PAGE_SIZE})
+              with ThreadPoolExecutor(BACKFILL_WORKERS) as pool:
+                  for page in pages:
+                      listed_keys = [item["Key"] for item in page.get("Contents", [])]
+                      target_keys = [key for key in listed_keys if (key_match := TARGET_KEY_PATTERN.match(key))
+                                     and start_date <= key_match.group(2) <= end_date]
+                      results = list(pool.map(backfill_file, target_keys))
+                      copied_count += results.count(True)
+                      failed_count += results.count(False)
+                      if listed_keys and context.get_remaining_time_in_millis() < BACKFILL_STOP_MS:
+                          next_options = dict(options, start_after=listed_keys[-1])
+                          return {"done": False, "copied": copied_count, "failed": failed_count,
+                                  "next_event": {"backfill": next_options}}
+              return {"done": True, "copied": copied_count, "failed": failed_count}
+
+
           def handler(event, context):
+              if "backfill" in event:  # started by a person from the Lambda console test tab
+                  return run_backfill(event["backfill"], context)
               detail = event["detail"]
               source_bucket = detail["bucket"]["name"]
               source_key = detail["object"]["key"]  # EventBridge sends the key as-is (not URL-encoded)

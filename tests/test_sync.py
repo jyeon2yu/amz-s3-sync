@@ -23,7 +23,8 @@ def s3():
 @pytest.fixture
 def sync(load_lambda, s3):
     def _sync(source_names="*", dest_root="live_rawdata_to_azuredbx/"):
-        return load_lambda("SyncFunction", DEST_BUCKET=DST, DEST_ROOT=dest_root, SOURCE_NAMES=source_names)
+        return load_lambda("SyncFunction", SOURCE_BUCKET=SRC, DEST_BUCKET=DST, DEST_ROOT=dest_root,
+                           SOURCE_NAMES=source_names)
     return _sync
 
 
@@ -230,3 +231,104 @@ def test_same_file_in_two_date_folders_both_copied_and_overwritten(s3, sync):
         run(fn, event(key, put(s3, key, b"old")))
         run(fn, event(key, put(s3, key, b"new " + date_folder.encode())))
         assert s3.get_object(Bucket=DST, Key=dest(key))["Body"].read() == b"new " + date_folder.encode()
+
+
+class FakeContext:
+    """Lambda context with a controllable remaining time (milliseconds)."""
+
+    def __init__(self, remaining_ms=15 * 60 * 1000):
+        self.remaining_ms = remaining_ms
+
+    def get_remaining_time_in_millis(self):
+        return self.remaining_ms
+
+
+def dev_keys(s3):
+    return sorted(item["Key"] for item in s3.list_objects_v2(Bucket=DST).get("Contents", []))
+
+
+BACKFILL_FILES = [
+    "sources/sales_kor/20230930/data/before_range.csv",
+    "sources/sales_kor/20231001/data/a.csv",
+    "sources/sales_kor/20240515/data/sub/b.csv",
+    "sources/sales_kor/20261203/data/c.csv",
+    "sources/sales_kor/20261204/data/after_range.csv",
+    "sources/sales_kor/20240515/meta/not_data.csv",
+    "sources/sales_kor/latest/data/not_a_date.csv",
+    "sources/sales_kor/report.csv",
+    "sources/sales_hybris/20240515/data/other_source.csv",
+]
+
+
+def test_backfill_copies_only_target_files_in_range(s3, sync):
+    for key in BACKFILL_FILES:
+        put(s3, key)
+    s3.put_object(Bucket=DST, Key="sources/sales_kor/20231001/data/a.csv", Body=b"dev-own-data")
+    fn = sync()
+    result = fn.handler({"backfill": {"source": "sales_kor", "start_date": "20231001", "end_date": "20261203"}},
+                        FakeContext())
+    assert result == {"done": True, "copied": 3, "failed": 0}
+    assert dev_keys(s3) == [
+        "live_rawdata_to_azuredbx/sales_kor/20231001/data/a.csv",
+        "live_rawdata_to_azuredbx/sales_kor/20240515/data/sub/b.csv",
+        "live_rawdata_to_azuredbx/sales_kor/20261203/data/c.csv",
+        "sources/sales_kor/20231001/data/a.csv",
+    ]
+    assert s3.get_object(Bucket=DST, Key="sources/sales_kor/20231001/data/a.csv")["Body"].read() == b"dev-own-data"
+
+
+def test_backfill_all_sources(s3, sync):
+    for key in BACKFILL_FILES:
+        put(s3, key)
+    result = sync().handler({"backfill": {"source": "*", "start_date": "20240101", "end_date": "20241231"}},
+                            FakeContext())
+    assert result["copied"] == 2  # sales_kor/20240515/data/sub/b.csv and sales_hybris/20240515/data/...
+
+
+def test_backfill_overwrites_existing_copy(s3, sync):
+    key = "sources/sales_kor/20240515/data/a.csv"
+    put(s3, key, b"new")
+    s3.put_object(Bucket=DST, Key=dest(key), Body=b"old")
+    sync().handler({"backfill": {"source": "sales_kor"}}, FakeContext())
+    assert s3.get_object(Bucket=DST, Key=dest(key))["Body"].read() == b"new"
+
+
+def test_backfill_stops_before_time_limit_and_resumes_with_next_event(s3, sync):
+    keys = ["sources/sales_kor/20240515/data/f%03d.csv" % number for number in range(25)]
+    for key in keys:
+        put(s3, key)
+    fn = sync()
+    fn.BACKFILL_PAGE_SIZE = 10
+    first = fn.handler({"backfill": {"source": "sales_kor"}}, FakeContext(remaining_ms=1000))
+    assert first["done"] is False and first["copied"] == 10
+    assert first["next_event"]["backfill"]["start_after"] == keys[9]
+    second = fn.handler(first["next_event"], FakeContext())
+    assert second == {"done": True, "copied": 15, "failed": 0}
+    assert len(dev_keys(s3)) == 25
+
+
+def test_backfill_reports_failed_files_and_continues(s3, sync):
+    for key in ("sources/sales_kor/20240515/data/a.csv", "sources/sales_kor/20240515/data/b.csv"):
+        put(s3, key)
+    fn = sync()
+    real_copy_object = fn.s3_client.copy_object
+
+    def copy_object(**copy_args):
+        if copy_args["CopySource"]["Key"].endswith("a.csv"):
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "CopyObject")
+        return real_copy_object(**copy_args)
+
+    fn.s3_client.copy_object = copy_object
+    with redirect_stdout(io.StringIO()):
+        result = fn.handler({"backfill": {"source": "sales_kor"}}, FakeContext())
+    assert result == {"done": True, "copied": 1, "failed": 1}
+
+
+@pytest.mark.parametrize("options", [
+    {"source": "sources/sales_kor"},
+    {"source": "sales_kor", "start_date": "2023-10-01"},
+    {"source": "sales_kor", "end_date": "261203"},
+])
+def test_backfill_rejects_bad_input(sync, options):
+    with pytest.raises(ValueError):
+        sync().handler({"backfill": options}, FakeContext())
