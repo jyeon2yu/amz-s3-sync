@@ -140,8 +140,7 @@ def test_eventbridge_filter_only_sends_data_paths(template, key, reaches_lambda)
 
 def test_eventbridge_filter_is_wider_than_lambda_rule(template, load_lambda):
     """Every key the Lambda copies must pass the EventBridge filter (otherwise it would never arrive)."""
-    sync_lambda = load_lambda("SyncFunction", SOURCE_BUCKET="prd", DEST_BUCKET="dev", DEST_ROOT="root/",
-                              SOURCE_NAMES="*")
+    sync_lambda = load_lambda("SyncFunction", DEST_BUCKET="dev", DEST_ROOT="root/", SOURCE_NAMES="*")
     for key in ("sources/a/20261201/data/x.csv", "sources/a/20261201/data/b/c/y.csv", "sources/a-b/20991231/data/z"):
         assert sync_lambda.TARGET_KEY_PATTERN.match(key)
         assert eventbridge_wildcard_matches("sources/*/*/data/*", key)

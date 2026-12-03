@@ -84,10 +84,9 @@
 | 3-3 | 스택 만들기 | ● | 5분 |
 | 3-4 | 메일 받을 사람 등록 | ● | 3분 |
 | 3-5 | 동작 확인 | ● | 5분 |
-| 3-6 | 과거 데이터 복사 | 필요 시 | 데이터 양에 따라 |
-| 3-7 | 버킷 정책 | 선택 | 5분 |
-| 3-8 | 개발 버킷 90일 보관 규칙 | 선택 | 3분 |
-| 3-9 | 비용 확인 설정 | 선택 | 2분 |
+| 3-6 | 버킷 정책 | 선택 | 5분 |
+| 3-7 | 개발 버킷 90일 보관 규칙 | 선택 | 3분 |
+| 3-8 | 비용 확인 설정 | 선택 | 2분 |
 
 ### 3-1. 준비
 
@@ -156,30 +155,7 @@
 
 복사가 안 되면 [8. 문제 해결](#8-문제-해결)을 보세요.
 
-### 3-6. 과거 데이터 복사
-
-자동 복사는 설치 **이후에** 생기거나 바뀐 파일만 복사합니다. 그전에 있던 파일은 한 번 복사해 줘야 합니다.
-
-1. Lambda 콘솔 → 복사 프로그램 **`amzn-s3-prd-to-dev-sync`** (이름 뒤에 `-notify`가 없는 것) 클릭
-2. **테스트** 탭 → **새 이벤트 생성** → 이벤트 이름 `backfill`
-3. **이벤트 JSON**을 모두 지우고 아래를 붙여 넣은 뒤, 소스 이름과 날짜를 바꿉니다.
-   ```json
-   {"backfill": {"source": "sales_kor", "start_date": "20231001", "end_date": "20261203"}}
-   ```
-   | 항목 | 의미 |
-   |---|---|
-   | `source` | 소스 이름. 모든 소스를 한 번에 하려면 `"*"` |
-   | `start_date`, `end_date` | 복사할 날짜 폴더 범위 (`yyyymmdd`, 양 끝 포함) |
-4. **저장** → **테스트**
-5. 결과(**실행 결과** → **세부 정보**)를 확인합니다.
-   - `{"done": true, "copied": 1234, "failed": 0}` → **끝.** 1,234개를 복사했습니다.
-   - `{"done": false, ..., "next_event": {...}}` → 한 번에 15분까지만 실행되어 **중간에 멈춘 것**입니다.
-     `next_event` 뒤의 `{"backfill": …}` 부분을 그대로 복사해 이벤트 JSON에 붙여 넣고 다시 **테스트**합니다. `"done": true`가 나올 때까지 반복합니다.
-   - `failed`가 0보다 크면 → [8. 문제 해결](#8-문제-해결)의 "과거 데이터 복사에 실패한 파일이 있어요"
-- 이미 복사된 파일도 다시 복사(덮어쓰기)하므로, 여러 번 실행해도 결과는 같습니다.
-- 과거 데이터 복사는 일일 리포트 건수에 포함되지 않습니다.
-
-### 3-7. 버킷 정책 (선택)
+### 3-6. 버킷 정책 (선택)
 
 운영·개발 버킷과 이 스택이 **같은 AWS 계정**이면 버킷 정책이 없어도 복사가 됩니다. 보안을 더 강화하고 싶을 때만 넣으세요.
 
@@ -251,7 +227,7 @@ Lambda 콘솔 → `amzn-s3-prd-to-dev-sync` → **구성** 탭 → **권한** �
 - `DenyInsecureTransport`는 암호화되지 않은 접속(HTTP)을 막는 규칙입니다. `"Principal": "*"`이지만 **거부(Deny)** 규칙이라 공개 정책이 아닙니다.
 - 스택을 지웠다가 다시 만들면 역할 ARN이 바뀌므로, 정책의 `<역할ARN>`도 새로 바꿔야 합니다.
 
-### 3-8. 개발 버킷 90일 보관 규칙 (선택)
+### 3-7. 개발 버킷 90일 보관 규칙 (선택)
 
 개발 버킷의 복사본을 **복사된 날부터 90일 뒤 자동 삭제**해 저장 비용을 줄입니다.
 
@@ -268,7 +244,7 @@ Lambda 콘솔 → `amzn-s3-prd-to-dev-sync` → **구성** 탭 → **권한** �
 - 90일은 **개발 버킷에 복사된 날** 기준입니다. 폴더 이름의 날짜와는 관계없습니다.
 - 삭제된 파일은 되돌릴 수 없습니다.
 
-### 3-9. 비용 확인 설정 (선택)
+### 3-8. 비용 확인 설정 (선택)
 
 1. **결제 및 비용 관리** 콘솔 → 왼쪽 **비용 할당 태그** → `Project`, `Component` 체크 → **활성화**
 2. 하루 정도 지나면 **Cost Explorer**에서 필터 **태그 → Project → `amzn-s3-prd-to-dev-sync`**로 이 프로젝트 비용만 볼 수 있습니다.
@@ -294,7 +270,7 @@ Lambda 콘솔 → `amzn-s3-prd-to-dev-sync` → **구성** 탭 → **권한** �
 | 에러 유형 | 뜻 | 할 일 |
 |---|---|---|
 | `AccessDenied` | 권한 부족 | 버킷 정책·KMS 암호화 설정이 바뀌었는지 확인 |
-| `InvalidRequest` | 대부분 5GB가 넘는 파일 | 기술 담당자에게 [부록](#11-부록-기술-담당자용) 방식으로 복사 요청 |
+| `InvalidRequest` | 대부분 5GB가 넘는 파일 | 이 프로젝트로는 복사할 수 없음 ([10. 알아 둘 제약](#10-알아-둘-제약)) |
 | `Timeout` | 15분 안에 못 끝냄 (아주 큰 파일) | 위와 같음 |
 | `NoSuchBucket` | 버킷 이름이 틀리거나 버킷이 없어짐 | 스택 설정의 버킷 이름 확인 |
 
@@ -381,7 +357,7 @@ SNS 콘솔 → 주제 `amzn-s3-prd-to-dev-sync-notify` → **구독 생성**(추
 |---|---|---|
 | **멈추기** | Lambda → `amzn-s3-prd-to-dev-sync` → 오른쪽 위 **스로틀** | EventBridge → 규칙 → `amzn-s3-prd-to-dev-sync-ObjectCreatedRule-…` → **비활성화** |
 | **다시 켜기** | 같은 함수 → **구성** → **동시성** → **편집** → **예약되지 않은 계정 동시성 사용**(또는 원래 `SyncMaxConcurrency` 값) → 저장 | 같은 규칙 → **활성화** |
-| **멈춘 동안 생긴 파일** | 대기했다가 **다시 켜면 자동 복사**. 단 6시간이 넘은 것은 실패 메일로 알려 줌 → [3-6](#3-6-과거-데이터-복사)으로 복사 | **자동 복사 안 됨** → 다시 켠 뒤 [3-6](#3-6-과거-데이터-복사)으로 멈춘 기간을 복사 |
+| **멈춘 동안 생긴 파일** | 대기했다가 **다시 켜면 자동 복사**. 단 6시간이 넘은 것은 복사되지 않고 실패 메일로 알려 줌 | **자동 복사 안 됨** (멈춘 기간의 파일은 개발 버킷에 생기지 않음) |
 
 - **메일도 멈추려면**: EventBridge 규칙 `…-DailyReportRule-…`, `…-FailureDigestRule-…`도 비활성화합니다. 일일 리포트를 켜 두면 `총 0건`으로 와서 멈춘 상태를 확인할 수 있습니다.
 - **운영 버킷의 EventBridge 설정(3-2)은 끄지 마세요.** 다른 시스템도 쓰고 있을 수 있습니다.
@@ -411,22 +387,12 @@ SNS 콘솔 → 주제 `amzn-s3-prd-to-dev-sync-notify` → **구독 생성**(추
    ```
    filter status="failed" | fields @timestamp, key, error, msg | sort @timestamp desc
    ```
-4. `key`가 실패한 파일, `msg`가 자세한 원인입니다. 원인을 해결한 뒤 [3-6](#3-6-과거-데이터-복사)으로 그 날짜를 다시 복사합니다.
+4. `key`가 실패한 파일, `msg`가 자세한 원인입니다. 원인을 해결해도 실패한 파일은 자동으로 다시 복사되지 않습니다. 운영 버킷에서 그 파일이 다시 바뀌면 그때 복사됩니다.
 
 소스·날짜별 복사 건수가 궁금하면 로그 그룹 `/aws/lambda/amzn-s3-prd-to-dev-sync`에서:
 ```
 filter status="copied" | stats count(*) as files by source, folder | sort source, folder
 ```
-</details>
-
-<details>
-<summary><b>과거 데이터 복사에 실패한 파일이 있어요 (failed가 0보다 큼)</b></summary>
-
-CloudWatch → Logs Insights → 로그 그룹 `/aws/lambda/amzn-s3-prd-to-dev-sync` →
-```
-filter status="backfill_failed" | fields @timestamp, key, error | sort @timestamp desc
-```
-`error`가 `InvalidRequest`면 대부분 5GB가 넘는 파일입니다. 기술 담당자에게 [부록](#11-부록-기술-담당자용)의 방법으로 복사를 요청하세요.
 </details>
 
 <details>
@@ -456,7 +422,7 @@ filter status="backfill_failed" | fields @timestamp, key, error | sort @timestam
 <details>
 <summary><b>버킷 정책 저장 오류: "Invalid principal" / "퍼블릭 액세스 차단"</b></summary>
 
-- `Invalid principal in policy`: Principal에 **Lambda 함수 ARN**을 넣은 경우입니다. [3-7](#3-7-버킷-정책-선택)의 ①처럼 **역할 ARN**(`arn:aws:iam::…:role/…`)을 넣으세요.
+- `Invalid principal in policy`: Principal에 **Lambda 함수 ARN**을 넣은 경우입니다. [3-6](#3-6-버킷-정책-선택)의 ①처럼 **역할 ARN**(`arn:aws:iam::…:role/…`)을 넣으세요.
 - `public policies are prevented by the BlockPublicPolicy setting`: `Allow` 규칙의 Principal을 `"*"`로 넣어 **누구나 읽을 수 있는 정책**이 된 경우입니다. 역할 ARN으로 바꾸세요. **퍼블릭 액세스 차단 설정은 끄지 마세요.**
 - `s3:PutBucketPolicy` 권한 오류: 로그인한 계정에 정책 수정 권한이 없습니다. AWS 관리자에게 요청하세요.
 </details>
@@ -481,8 +447,8 @@ filter status="backfill_failed" | fields @timestamp, key, error | sort @timestam
 **복사 폴더 이름 변경** (`inbound_source/` 등 → `live_rawdata_to_azuredbx/`)
 1. 새 `template.yaml`로 [스택 업데이트](#6-1-스택-설정-바꾸는-방법) → `DestRoot`가 `live_rawdata_to_azuredbx/`인지 확인
 2. 개발 버킷 정책을 넣었다면 `AllowSyncLambdaWriteSources`의 Resource를 `…/live_rawdata_to_azuredbx/*`로 수정
-3. 90일 보관 규칙을 넣었다면 이전 폴더 규칙을 지우고 [3-8](#3-8-개발-버킷-90일-보관-규칙-선택)로 다시 만들기
-4. 이전 폴더의 파일은 자동으로 옮겨지지 않습니다. [3-6](#3-6-과거-데이터-복사)으로 운영 버킷에서 다시 복사합니다.
+3. 90일 보관 규칙을 넣었다면 이전 폴더 규칙을 지우고 [3-7](#3-7-개발-버킷-90일-보관-규칙-선택)로 다시 만들기
+4. 이전 폴더의 파일은 새 폴더로 옮겨지지 않습니다. 새 폴더에는 업데이트 이후 생기거나 바뀐 파일만 복사됩니다.
 5. [3-5](#3-5-동작-확인)로 새 폴더에 복사되는지 확인
 
 ---
@@ -491,7 +457,8 @@ filter status="backfill_failed" | fields @timestamp, key, error | sort @timestam
 
 | 제약 | 설명 |
 |---|---|
-| 파일 하나당 최대 5GB | 넘는 파일은 실패 메일에 `InvalidRequest`로 나옵니다. 기술 담당자가 [부록](#11-부록-기술-담당자용)의 방법으로 복사해야 합니다 |
+| 설치 전 파일은 복사 안 됨 | 설치(또는 다시 켠) 이후에 생기거나 바뀐 파일만 복사합니다. 그전 파일을 한꺼번에 복사하는 기능은 없습니다 |
+| 파일 하나당 최대 5GB | 넘는 파일은 실패 메일에 `InvalidRequest`로 나오며 복사되지 않습니다 |
 | 삭제는 반영 안 됨 | 운영 버킷에서 지운 파일이 개발 버킷에는 남습니다 (90일 보관 규칙을 쓰면 90일 뒤 정리) |
 | 새 소스 자동 복사 | `SourceNames`가 `*`이면 운영 버킷에 새로 생긴 소스도 검토 없이 개발 버킷으로 복사됩니다. 민감한 데이터가 생길 수 있으면 이름을 지정하세요 |
 | 같은 리전 | 스택은 운영 버킷과 같은 리전에 만들어야 합니다 |
@@ -511,7 +478,6 @@ deployment/dev.yaml             CloudFormation Git sync 배포 파일
 policies/                       버킷 정책 2개, 개발 버킷 보관 규칙 (ARN 대신 자리표시자)
 scripts/
   check.sh                      상태 점검 (읽기 전용, "5. 정기 점검"의 CLI 버전)
-  backfill.sh                   과거 데이터 복사 CLI 버전 (5GB 초과 파일도 복사 가능)
   apply-bucket-policies.sh      두 버킷에 정책 적용 (역할 ARN 자동 입력)
   apply-dev-lifecycle.sh        개발 버킷 보관 규칙 적용
 tools/test-file-generator.yaml  (테스트용) 운영 버킷에 주기적으로 test_*.csv를 만드는 별도 스택
@@ -527,8 +493,6 @@ AWS 콘솔 위쪽 `>_` 아이콘(CloudShell)에서 실행합니다. 모든 스�
 ```bash
 git clone https://github.com/jyeon2yu/amz-s3-sync.git && cd amz-s3-sync
 ./scripts/check.sh                                  # 상태 점검 (FAIL이 있으면 종료 코드 1)
-DRY_RUN=1 ./scripts/backfill.sh sales_kor           # 과거 데이터 복사 대상 확인
-START_DATE=20231001 ./scripts/backfill.sh sales_kor # 실제 복사 (aws s3 sync: 5GB 초과도 분할 복사)
 ./scripts/apply-bucket-policies.sh                  # 버킷 정책 적용 (기존 정책이 있으면 중단)
 ./scripts/apply-dev-lifecycle.sh                    # 보관 규칙 적용 (기존 규칙이 있으면 중단)
 ```
@@ -542,7 +506,6 @@ START_DATE=20231001 ./scripts/backfill.sh sales_kor # 실제 복사 (aws s3 sync
 - **덮어쓰기 경쟁 방지**: 이벤트의 ETag로 `CopySourceIfMatch` 복사 → 늦게 도착한 옛 이벤트는 412로 건너뜀.
 - **지워진 파일**: 복사 역할에 `s3:ListBucket`이 있어 `NoSuchKey`로 판별해 건너뜀(실패로 세지 않음).
 - **메일 집계**: 복사 로그(`status="copied"`)와 실패 로그(`status="failed"`)를 Logs Insights로 집계. 10분 요약은 스케줄 시각 기준 직전 10분(2분 앞당김).
-- **backfill (Lambda)**: `ListObjectsV2`(200개씩) → 16개 병렬 `CopyObject`. 남은 시간이 90초 미만이면 `next_event`(`start_after` 포함)를 반환.
 - **권한(최소)**: 복사 역할 = 운영 `sources/*` 읽기, 운영 버킷 목록 조회, 개발 `{DestRoot}*` 쓰기, 로그, 알림 Lambda 호출. 알림 역할 = SNS 발행, 로그 조회·쓰기.
 - **Git sync**: CloudFormation → 스택 → Git 동기화로 `deployment/dev.yaml`을 연결하면 `main` push가 곧 배포입니다. PR 댓글은 끄고, `main` 브랜치 보호(직접 push 금지, PR·`test` 통과 필수)를 설정하세요.
 </details>
@@ -578,7 +541,7 @@ ruff check tests && cfn-lint template.yaml tools/test-file-generator.yaml && pyt
 
 | # | 논리 ID | 종류 | 실제 이름 | 역할·주요 설정 |
 |:---:|---|---|---|---|
-| 1 | `SyncFunction` | Lambda 함수 | `amzn-s3-prd-to-dev-sync` | 복사·backfill. python3.12, arm64, 256MB, 제한 시간 900초 |
+| 1 | `SyncFunction` | Lambda 함수 | `amzn-s3-prd-to-dev-sync` | 복사. python3.12, arm64, 256MB, 제한 시간 900초 |
 | 2 | `SyncLogGroup` | CloudWatch 로그 그룹 | `/aws/lambda/amzn-s3-prd-to-dev-sync` | 복사 로그, 14일 보관 |
 | 3 | `SyncRole` | IAM 역할 | `amzn-s3-prd-to-dev-sync-SyncRole-…` | 운영 `sources/*` 읽기, 운영 버킷 목록 조회, 개발 `{DestRoot}*` 쓰기, 로그 쓰기, 알림 Lambda 호출 |
 | 4 | `SyncInvokeConfig` | Lambda 비동기 호출 설정 | (SyncFunction에 붙음) | 재시도 2회, 최종 실패 시 NotifyFunction으로 전달 |
@@ -601,10 +564,10 @@ ruff check tests && cfn-lint template.yaml tools/test-file-generator.yaml && pyt
 |---|---|:---:|---|
 | 운영 버킷 | 속성 → Amazon EventBridge **켜기** | ● | [3-2](#3-2-운영-버킷에서-eventbridge-켜기) |
 | SNS 주제 | 이메일 구독(받는 사람) | ● | [3-4](#3-4-메일-받을-사람-등록) |
-| 운영 버킷 | 버킷 정책 `DenyInsecureTransport`, `AllowSyncLambdaReadSources`, `AllowSyncLambdaListBucket` | 선택 | [3-7](#3-7-버킷-정책-선택) |
-| 개발 버킷 | 버킷 정책 `DenyInsecureTransport`, `AllowSyncLambdaWriteSources` | 선택 | [3-7](#3-7-버킷-정책-선택) |
-| 개발 버킷 | 수명 주기 규칙 `sync-expire-90d` (접두사 `live_rawdata_to_azuredbx/`) | 선택 | [3-8](#3-8-개발-버킷-90일-보관-규칙-선택) |
-| 결제 콘솔 | 비용 할당 태그 `Project`, `Component` 활성화 | 선택 | [3-9](#3-9-비용-확인-설정-선택) |
+| 운영 버킷 | 버킷 정책 `DenyInsecureTransport`, `AllowSyncLambdaReadSources`, `AllowSyncLambdaListBucket` | 선택 | [3-6](#3-6-버킷-정책-선택) |
+| 개발 버킷 | 버킷 정책 `DenyInsecureTransport`, `AllowSyncLambdaWriteSources` | 선택 | [3-6](#3-6-버킷-정책-선택) |
+| 개발 버킷 | 수명 주기 규칙 `sync-expire-90d` (접두사 `live_rawdata_to_azuredbx/`) | 선택 | [3-7](#3-7-개발-버킷-90일-보관-규칙-선택) |
+| 결제 콘솔 | 비용 할당 태그 `Project`, `Component` 활성화 | 선택 | [3-8](#3-8-비용-확인-설정-선택) |
 
 - 스택을 지운 뒤에는 ②의 버킷 정책(역할 ARN이 사라져 무효가 됨)과 운영 버킷 EventBridge 설정(다른 시스템이 쓰지 않을 때만)을 정리하세요.
 - 운영·개발 버킷 자체는 이 프로젝트가 만들거나 지우지 않습니다.
