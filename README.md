@@ -53,6 +53,7 @@ prd 버킷 ──Object Created──▶ EventBridge ──▶ 복사 Lambda ─
 | ❌ 제외 | `sources/sales_kor/latest/data/d.csv`, `…/261201/data/…` | 날짜 폴더가 아님 (숫자 8자리만 인정) |
 
 - **날짜 폴더**는 이름을 미리 정해 두지 않고, **숫자 8자리면 어떤 날짜든** 자동으로 잡습니다.
+- **두 단계로 거릅니다**: EventBridge 규칙이 먼저 `sources/*/*/data/*` 형태의 파일만 Lambda로 보내고(대상이 아닌 파일은 Lambda가 실행되지 않음), Lambda가 날짜 8자리·소스 이름을 정확히 확인합니다.
 - **소스**(`sales_kor`, `sales_hybris` …)는 기본적으로 `sources/` 아래 전부이며, 새 소스도 자동 포함됩니다.
 
 ### 주요 특징
@@ -76,6 +77,7 @@ template.yaml                 메인 스택 (복사·알림 Lambda, 스케줄, S
 deployment/dev.yaml           Git sync 배포 파일 (스택 파라미터 값)
 policies/                     버킷 정책 2개, dev 90일 보관 규칙 (ARN 대신 자리표시자)
 scripts/
+  check.sh                    설정 상태 점검 (읽기 전용)
   backfill.sh                 과거 데이터 일괄 복사
   apply-bucket-policies.sh    두 버킷에 정책 적용
   apply-dev-lifecycle.sh      dev 버킷에 보관 규칙 적용
@@ -95,7 +97,7 @@ pyproject.toml                코딩 규칙(ruff)·pytest 설정
 | 1 | prd 버킷 EventBridge 켜기 | ● | S3 콘솔 |
 | 2 | 스택 배포 | ● | CloudFormation |
 | 3 | 메일 받을 사람 등록 | ● | SNS 콘솔 |
-| 4 | 동작 확인 | ● | CloudShell |
+| 4 | 동작 확인 + 상태 점검 | ● | CloudShell |
 | 5 | 버킷 정책 적용 | 권장 | CloudShell |
 | 6 | dev 90일 보관 규칙 | 선택 | CloudShell |
 | 7 | 과거 데이터 복사 | 필요 시 | CloudShell |
@@ -202,6 +204,7 @@ aws s3 rm s3://amzn-s3-dev-source/live_rawdata_to_azuredbx/sales_kor/20991231/da
 
 - **복사되지 않으면**: CloudWatch 로그 `/aws/lambda/amzn-s3-prd-to-dev-sync`와 EventBridge 규칙의 모니터링 탭(`TriggeredRules`, `Invocations`)을 확인합니다.
 - **메일 확인**: Lambda 콘솔 → `amzn-s3-prd-to-dev-sync-notify` → 테스트 이벤트 `{"action": "daily_report"}`로 바로 받아 볼 수 있습니다.
+- **상태 점검**: 마지막으로 `./scripts/check.sh`를 실행해 `FAIL 0개`인지 확인합니다 ([7. 운영](#7-운영) 참고).
 
 ### 3-5. 버킷 정책 적용 (권장)
 
@@ -350,6 +353,40 @@ Billing 콘솔 → 비용 할당 태그 → `Project`, `Component` 선택 → **
 
 ## 7. 운영
 
+### 상태 점검 (`scripts/check.sh`)
+
+스택 밖에서 손으로 한 설정까지 포함해 현재 상태를 한 번에 확인합니다. **읽기만 하고 아무것도 바꾸지 않으며**, 계정 ID·이메일은 출력하지 않습니다.
+
+```bash
+./scripts/check.sh                     # 기본 스택: amzn-s3-prd-to-dev-sync (다르면 STACK=<이름>)
+```
+
+```
+== prd 버킷 이벤트
+  OK    EventBridge 켜짐
+        기존 Lambda 이벤트 알림: 70개 (이전 점검 결과와 같은지 비교)
+== 복사 Lambda
+  FAIL  스로틀됨 (예약 동시성 0, 복사 중지 상태)
+...
+결과: FAIL 1개, WARN 0개
+```
+
+| 점검 | FAIL (즉시 조치) | WARN (확인 권장) |
+|---|---|---|
+| 스택 | 상태가 `*_COMPLETE`가 아님 | |
+| prd 버킷 | EventBridge 꺼짐 (복사가 전혀 안 됨) | |
+| EventBridge 규칙 | 복사 규칙 비활성화 | 메일 규칙 비활성화 |
+| 복사 Lambda | 스로틀됨 (예약 동시성 0) | 예약 동시성이 스택 값과 다름 (콘솔에서 바뀜) |
+| 메일 | 확인된 구독 0개, 알림 오류 알람 `ALARM` | 확인 대기 구독 있음 |
+| 버킷 정책 | | 우리 규칙이 없거나 SyncRole이 바뀜 (스택 재생성 후) |
+| dev 보관 규칙 | **dev `sources/` 대상 규칙이 켜짐** (원본 데이터 삭제 위험) | `live_rawdata_to_azuredbx/` 규칙 없음 |
+
+- **언제 실행하나**: 설치 직후, 설정을 바꾼 뒤, 담당자가 바뀔 때, 그리고 주기적으로(예: 주 1회) 실행하세요. FAIL이 있으면 종료 코드 1을 돌려줍니다.
+- **필요한 읽기 권한**: `cloudformation:Describe*`, `s3:GetBucketNotification`, `s3:GetBucketPolicy`, `s3:GetLifecycleConfiguration`, `events:DescribeRule`, `lambda:GetFunctionConcurrency`, `sns:ListSubscriptionsByTopic`, `cloudwatch:DescribeAlarms`.
+- **기존 알림 수 추적**: "기존 Lambda 이벤트 알림" 수는 prd의 다른 팀 설정입니다. 갑자기 줄었다면 누군가 알림 설정을 덮어쓴 것이니 확인하세요.
+
+### 자주 하는 작업
+
 | 할 일 | 방법 |
 |---|---|
 | 실패한 파일 확인 | Logs Insights → `/aws/lambda/amzn-s3-prd-to-dev-sync-notify`<br>`filter status="failed" \| fields @timestamp, key, error, msg \| sort @timestamp desc` |
@@ -375,6 +412,7 @@ CloudFormation 스택에는 일시 중지 기능이 없으므로, 복사 Lambda�
 | **몇 시간 이내** (권장) | Lambda 콘솔 → `amzn-s3-prd-to-dev-sync` → **스로틀** | 구성 → 동시성 → 편집 → 원래 값으로 (`SyncMaxConcurrency` 값 또는 "예약되지 않은 계정 동시성 사용") | 대기열에 쌓였다가 **재개 후 자동 복사**. 6시간을 넘긴 것은 실패로 기록됨 → backfill |
 | **오래** | EventBridge 콘솔 → 규칙 `…-ObjectCreatedRule-…` → **비활성화** | 같은 규칙 → **활성화** | 쌓이지 않고 사라짐 → 재개 후 **반드시** `START_DATE=<중지 시작일> ./scripts/backfill.sh` |
 
+- **상태 확인**: 중지·재개 후 `./scripts/check.sh`를 실행하면 중지 상태(스로틀, 규칙 비활성화)가 FAIL/WARN으로 보입니다. 재개 후에는 `FAIL 0개`인지 확인하세요.
 - **메일도 멈추려면**: 규칙 `…-DailyReportRule-…`과 `…-FailureDigestRule-…`도 비활성화합니다. 리포트를 켜 두면 중지 기간에 `총 0건`으로 와서 멈춘 상태를 확인할 수 있습니다.
 - **하지 말 것**
   - **스택 삭제**: 로그가 지워지고, 다시 만들면 역할 ARN이 바뀌어 버킷 정책도 다시 고쳐야 합니다.
@@ -422,8 +460,8 @@ pytest
 |---|---|
 | `tests/test_sync.py` | 복사 대상 경로, `+`·`%`·공백·한글 파일명, 지워진 파일 건너뛰기, 권한 오류 재시도, 덮어쓰기 경쟁, `CopyObject` 한 번만 호출, 원본 태그 미조회 |
 | `tests/test_notify.py` | 실패 시 기록만 함, 메일 형식(글자 단위), 10분 스케줄과 집계 구간 일치, 메일 제목 영문 |
-| `tests/test_template.py` | 리소스 목록 고정, 템플릿 영문 전용, 입력값 검증, 최소 권한, 정책·배포 파일에 계정 ID·키·이메일 없음 |
-| `tests/test_scripts.py` | backfill 날짜 필터, 정책·보관 규칙 스크립트의 안전장치 |
+| `tests/test_template.py` | 리소스 목록 고정, EventBridge 경로 필터(Lambda 규칙보다 넓고 `data/` 밖은 차단), 템플릿 영문 전용, 입력값 검증, 최소 권한, 정책·배포 파일에 계정 ID·키·이메일 없음 |
+| `tests/test_scripts.py` | backfill 날짜 필터, 정책·보관 규칙 스크립트의 안전장치, 상태 점검의 FAIL/WARN 판정과 민감 정보 미출력 |
 | `tests/test_code_style.py` | 템플릿 안 Lambda 코드의 코딩 규칙 (`ruff`, snake_case, 한 글자 이름 금지, 분할 복사 미사용) |
 
 GitHub Actions가 `main` push와 PR마다 위 검사를 실행합니다. 워크플로는 읽기 권한만 갖고 AWS 인증 정보를 쓰지 않으며, Action은 커밋 SHA로 고정되어 있습니다.

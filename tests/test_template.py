@@ -117,3 +117,30 @@ def test_bucket_policies_use_role_placeholder(name):
     principals = [statement["Principal"] for statement in policy["Statement"] if statement["Effect"] == "Allow"]
     assert principals and all(principal == {"AWS": "<SYNC_ROLE_ARN>"} for principal in principals)
     assert any(statement["Sid"] == "DenyInsecureTransport" for statement in policy["Statement"])
+
+
+def eventbridge_wildcard_matches(pattern, value):
+    """EventBridge wildcard filter: "*" matches any characters (including "/"), everything else is literal."""
+    return re.fullmatch(".*".join(map(re.escape, pattern.split("*"))), value) is not None
+
+
+@pytest.mark.parametrize("key, reaches_lambda", [
+    ("sources/sales_kor/20261201/data/a.csv", True),
+    ("sources/sales_kor/20261201/data/sub/b.csv", True),
+    ("sources/sales_kor/latest/data/c.csv", True),       # passes the filter; the Lambda's regex skips it
+    ("sources/sales_kor/20261201/meta/d.csv", False),
+    ("sources/sales_kor/report.csv", False),
+    ("other/sales_kor/20261201/data/e.csv", False),
+])
+def test_eventbridge_filter_only_sends_data_paths(template, key, reaches_lambda):
+    key_filter = template["Resources"]["ObjectCreatedRule"]["Properties"]["EventPattern"]["detail"]["object"]["key"]
+    assert key_filter == [{"wildcard": "sources/*/*/data/*"}]
+    assert eventbridge_wildcard_matches(key_filter[0]["wildcard"], key) is reaches_lambda
+
+
+def test_eventbridge_filter_is_wider_than_lambda_rule(template, load_lambda):
+    """Every key the Lambda copies must pass the EventBridge filter (otherwise it would never arrive)."""
+    sync_lambda = load_lambda("SyncFunction", DEST_BUCKET="dev", DEST_ROOT="root/", SOURCE_NAMES="*")
+    for key in ("sources/a/20261201/data/x.csv", "sources/a/20261201/data/b/c/y.csv", "sources/a-b/20991231/data/z"):
+        assert sync_lambda.TARGET_KEY_PATTERN.match(key)
+        assert eventbridge_wildcard_matches("sources/*/*/data/*", key)

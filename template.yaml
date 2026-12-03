@@ -203,7 +203,9 @@ Resources:
           bucket:
             name: [!Ref SourceBucket]
           object:
-            key: [{ prefix: sources/ }]
+            # Only sources/{name}/{folder}/data/... reaches the Lambda ("*" also matches "/").
+            # The Lambda still checks the exact rule (8-digit date folder, source names).
+            key: [{ wildcard: "sources/*/*/data/*" }]
       Targets:
         - Id: sync
           Arn: !GetAtt SyncFunction.Arn

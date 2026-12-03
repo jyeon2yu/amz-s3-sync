@@ -157,3 +157,79 @@ def test_policy_script_refuses_bad_dest_root(tmp_path, root):
     env["DEST_ROOT_PARAM"] = root
     result = run(["bash", "scripts/apply-bucket-policies.sh"], env, stdin="yes\nyes\n")
     assert result.returncode != 0 and "PUT " not in result.stdout
+
+
+FAKE_AWS_CHECK = r"""#!/bin/sh
+case "$*" in
+  *describe-stacks*StackStatus*) echo "${STACK_STATUS-UPDATE_COMPLETE}";;
+  *describe-stacks*)
+    case "$*" in
+      *SourceBucket*) echo amzn-s3-prd-source;;
+      *DestBucket*) echo amzn-s3-dev-source;;
+      *DestRoot*) echo live_rawdata_to_azuredbx/;;
+      *SyncMaxConcurrency*) echo "${SYNC_MAX-0}";;
+    esac;;
+  *describe-stack-resource*)
+    case "$*" in
+      *ObjectCreatedRule*) echo stack-ObjectCreatedRule-A;;
+      *DailyReportRule*) echo stack-DailyReportRule-B;;
+      *FailureDigestRule*) echo stack-FailureDigestRule-C;;
+      *SyncFunction*) echo amzn-s3-prd-to-dev-sync;;
+      *SyncRole*) echo stack-SyncRole-TEST;;
+      *NotifyTopic*) echo arn:aws:sns:ap-northeast-2:000000000000:stack-notify;;
+    esac;;
+  *get-bucket-notification-configuration*)
+    if [ -n "$EVENTBRIDGE_OFF" ]; then echo '{"LambdaFunctionConfigurations": [{}, {}]}'
+    else echo '{"LambdaFunctionConfigurations": [{}, {}], "EventBridgeConfiguration": {}}'; fi;;
+  *"events describe-rule"*) case "$*" in *"$DISABLED_RULE"-*) echo DISABLED;; *) echo ENABLED;; esac;;
+  *get-function-concurrency*) echo "${RESERVED-None}";;
+  *list-subscriptions-by-topic*) echo "${SUBSCRIPTIONS-arn:aws:sns:ap-northeast-2:000000000000:stack-notify:1}";;
+  *describe-alarms*) echo "${ALARM_STATE-OK}";;
+  *get-bucket-policy*)
+    echo '{"Statement": [{"Sid": "AllowSyncLambdaReadSources"}, {"Sid": "AllowSyncLambdaWriteSources"}],'
+    echo ' "Principal": "arn:aws:iam::000000000000:role/stack-SyncRole-TEST"}';;
+  *get-bucket-lifecycle-configuration*) echo "${LIFECYCLE_PREFIXES-live_rawdata_to_azuredbx/}";;
+esac
+"""
+
+
+def run_check(tmp_path, **settings):
+    env = fake_aws(tmp_path, FAKE_AWS_CHECK)
+    env.update({"DISABLED_RULE": "none", **settings})
+    return run(["bash", "scripts/check.sh"], env)
+
+
+def test_check_all_good(tmp_path):
+    result = run_check(tmp_path)
+    assert result.returncode == 0, result.stdout
+    assert "FAIL 0개, WARN 0개" in result.stdout
+    assert "000000000000" not in result.stdout and "@" not in result.stdout  # no account id or email printed
+
+
+@pytest.mark.parametrize("settings, expected", [
+    ({"EVENTBRIDGE_OFF": "1"}, "EventBridge 꺼짐"),
+    ({"DISABLED_RULE": "ObjectCreatedRule"}, "ObjectCreatedRule 상태 'DISABLED'"),
+    ({"RESERVED": "0"}, "스로틀됨"),
+    ({"SUBSCRIPTIONS": "PendingConfirmation"}, "확인된 구독 없음"),
+    ({"ALARM_STATE": "ALARM"}, "알림 오류 알람 ALARM"),
+    ({"LIFECYCLE_PREFIXES": "sources/ live_rawdata_to_azuredbx/"}, "'sources/' 대상 보관 규칙"),
+    ({"STACK_STATUS": "UPDATE_ROLLBACK_COMPLETE"}, "스택 상태 UPDATE_ROLLBACK_COMPLETE"),
+])
+def test_check_reports_failures(tmp_path, settings, expected):
+    result = run_check(tmp_path, **settings)
+    assert result.returncode == 1
+    assert any(line.strip().startswith("FAIL") and expected in line for line in result.stdout.splitlines()), \
+        result.stdout
+
+
+@pytest.mark.parametrize("settings, expected", [
+    ({"DISABLED_RULE": "DailyReportRule"}, "DailyReportRule 상태 'DISABLED'"),
+    ({"SUBSCRIPTIONS": "arn:aws:sns:x:1 PendingConfirmation"}, "확인 대기 구독 1개"),
+    ({"LIFECYCLE_PREFIXES": ""}, "보관 규칙 없음"),
+    ({"RESERVED": "5", "SYNC_MAX": "20"}, "예약 동시성 5, 스택 값은 20"),
+])
+def test_check_reports_warnings_only(tmp_path, settings, expected):
+    result = run_check(tmp_path, **settings)
+    assert result.returncode == 0, result.stdout
+    assert any(line.strip().startswith("WARN") and expected in line for line in result.stdout.splitlines()), \
+        result.stdout
