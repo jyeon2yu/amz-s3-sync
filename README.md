@@ -50,17 +50,51 @@ tests/                      자동 테스트 (pytest)
 .github/workflows/test.yml  push·PR마다 테스트 실행
 ```
 
-## 처음 설정 순서
+## 작업 순서
 
-스크립트는 **AWS CloudShell**(AWS 콘솔 상단 `>_` 아이콘)에서 실행하는 것을 권장합니다. bash와 aws CLI가 이미 있고 무료입니다.
+| 단계 | 작업 | 필수 | 어디서 |
+|---|---|---|---|
+| 0 | 사전 확인 | 필수 | CloudShell |
+| 1 | prd 버킷 EventBridge 켜기 (기존 알림 백업·확인 포함) | 필수 | S3 콘솔 + CloudShell |
+| 2 | 스택 배포 | 필수 | CloudFormation |
+| 3 | 메일 받을 사람 등록 | 필수 | SNS 콘솔 |
+| 4 | 동작 확인 | 필수 | CloudShell |
+| 5 | 버킷 정책 적용 | 권장 | CloudShell |
+| 6 | dev 90일 보관 규칙 적용 | 선택 | CloudShell |
+| 7 | 과거 데이터 일괄 복사 | 필요 시 | CloudShell |
+| 8 | 비용 할당 태그 활성화 | 선택 | Billing 콘솔 |
+
+이미 이전 버전 스택을 배포했다면 맨 아래 [이전 버전에서 업데이트](#이전-버전에서-업데이트)를 먼저 보세요.
+
+스크립트는 **AWS CloudShell**(AWS 콘솔 상단 `>_` 아이콘)에서 실행합니다. bash와 aws CLI가 이미 있고 무료입니다.
 ```bash
 git clone https://github.com/jyeon2yu/amz-s3-sync.git && cd amz-s3-sync
 ```
 
-### 1. 소스 버킷에서 EventBridge 알림 켜기
-S3 콘솔 → `amzn-s3-prd-source` → 속성 → 이벤트 알림 → **Amazon EventBridge → 편집 → 켜기**
+### 0. 사전 확인
+| 확인 | 명령 / 방법 | 판단 |
+|---|---|---|
+| prd 이벤트 알림을 IaC가 관리하는지 | 사내 Terraform·CloudFormation 저장소에서 `amzn-s3-prd-source` 검색 | IaC가 관리하면 1단계를 콘솔이 아니라 **그 코드**에서 해야 함 (Terraform `eventbridge = true`, CloudFormation `EventBridgeConfiguration`). 콘솔에서 켜면 다음 IaC 배포 때 꺼짐 |
+| Lambda 동시 실행 한도 | `aws lambda get-account-settings --query AccountLimit.ConcurrentExecutions` | 10이면 `SyncMaxConcurrency`는 `0` 유지 (0보다 크면 배포 실패). 1000이면 `20` 권장 |
+| 리전 | prd 버킷과 스택을 같은 리전에 배포 | 다르면 이벤트가 전달되지 않음 |
+| dev 버킷의 기존 `sources/` | 이 데이터는 건드리지 않음 | 복사본은 `inbound_source/` 아래로만 감 |
 
-CLI의 `put-bucket-notification-configuration`은 기존 알림 설정을 통째로 덮어쓰므로 콘솔에서 켜세요.
+### 1. prd 버킷 EventBridge 켜기
+prd에는 Lambda로 가는 S3 이벤트 알림이 약 70개 있습니다. **EventBridge를 켜도 이 알림들은 그대로 동작합니다.** S3가 기존 알림과 별도로 EventBridge에도 이벤트를 보낼 뿐입니다.
+
+1. 현재 설정 백업 (Lambda ARN과 계정 ID가 들어 있으니 **GitHub에 올리지 마세요**)
+   ```bash
+   aws s3api get-bucket-notification-configuration --bucket amzn-s3-prd-source > prd-notification-backup.json
+   python3 -c "import json; c=json.load(open('prd-notification-backup.json')); print('Lambda 알림 수:', len(c.get('LambdaFunctionConfigurations', [])), '| EventBridge:', 'EventBridgeConfiguration' in c)"
+   ```
+2. S3 콘솔 → `amzn-s3-prd-source` → 속성 → 이벤트 알림 → 하단 **Amazon EventBridge → 편집 → 켜기** → 저장
+   CLI `put-bucket-notification-configuration`은 쓰지 마세요. 설정 전체를 덮어써서 기존 알림 70개가 사라질 수 있습니다.
+3. 다시 확인: **Lambda 알림 수가 1번과 같고**, `EventBridge: True`여야 합니다.
+   ```bash
+   aws s3api get-bucket-notification-configuration --bucket amzn-s3-prd-source \
+     | python3 -c "import json,sys; c=json.load(sys.stdin); print('Lambda 알림 수:', len(c.get('LambdaFunctionConfigurations', [])), '| EventBridge:', 'EventBridgeConfiguration' in c)"
+   ```
+4. 되돌리려면 같은 화면에서 EventBridge만 **끄기**합니다. 기존 알림에는 영향이 없습니다.
 
 ### 2. 스택 배포
 **A. Git sync (권장)**: `main`에 push하면 자동 배포됩니다.
@@ -78,17 +112,47 @@ CLI의 `put-bucket-notification-configuration`은 기존 알림 설정을 통째
 
 연결한 뒤에는 파라미터를 `deployment/dev.yaml`에서만 바꾸세요. 콘솔에서 바꾼 값은 다음 push 때 덮어써집니다. 기존 스택에 연결하기 전에는 `deployment/dev.yaml` 값이 현재 스택 값과 같은지 먼저 확인하세요.
 
-**B. 콘솔 또는 CLI**
+**B. 콘솔 또는 CLI**: 스택 이름 `amzn-s3-prd-to-dev-sync`, 템플릿 `template.yaml`. 파라미터는 기본값 그대로 두면 됩니다 (`DestRoot=inbound_source/`, `SourceNames=*`, `SyncMaxConcurrency=0`).
 ```bash
 aws cloudformation deploy --template-file template.yaml \
   --stack-name amzn-s3-prd-to-dev-sync --capabilities CAPABILITY_IAM
 ```
+배포 결과는 스택 상태가 `CREATE_COMPLETE` 또는 `UPDATE_COMPLETE`인지로 확인합니다. 실패하면 이벤트 탭에서 상태가 `*_FAILED`인 줄의 **상태 사유**를 확인하세요.
 
 ### 3. 메일 받을 사람 등록
 SNS 콘솔 → 주제 → `amzn-s3-prd-to-dev-sync-notify` → **구독 생성** → 프로토콜 `이메일`, 엔드포인트에 주소 입력.
 받는 사람이 확인 메일에서 **Confirm subscription**을 눌러야 받기 시작합니다. 여러 명이면 사람마다 구독을 하나씩 만들고, 삭제도 같은 화면에서 합니다. 이메일은 저장소에 두지 않습니다.
 
-### 4. 버킷 정책 적용 (선택, 권장)
+### 4. 동작 확인
+**주의: prd `sources/` 아래에 올린 테스트 파일은 경로 조건이 맞는 기존 운영 Lambda(70개 중 일부)도 실행시킬 수 있습니다.** 먼저 1단계 백업 파일에서 테스트할 경로에 걸리는 알림이 없는지 확인하고, 걸리지 않는 경로나 확장자를 고르세요.
+```bash
+python3 - <<'EOF'
+import json, fnmatch
+key = "sources/sales_kor/test_manual/check.txt"   # 테스트할 경로
+c = json.load(open("prd-notification-backup.json"))
+for kind in ("LambdaFunctionConfigurations", "QueueConfigurations", "TopicConfigurations"):
+    for n in c.get(kind, []):
+        if not any(e.startswith("s3:ObjectCreated") for e in n.get("Events", [])):
+            continue  # upload only fires ObjectCreated notifications
+        rules = {r["Name"].lower(): r["Value"] for r in n.get("Filter", {}).get("Key", {}).get("FilterRules", [])}
+        if key.startswith(rules.get("prefix", "")) and key.endswith(rules.get("suffix", "")):
+            print("이 경로에 걸리는 알림:", kind, n.get("Id"), rules)
+EOF
+```
+아무것도 출력되지 않으면 그 경로로 테스트합니다.
+```bash
+echo "sync check" > check.txt
+aws s3 cp check.txt s3://amzn-s3-prd-source/sources/sales_kor/test_manual/check.txt
+sleep 30
+aws s3 ls s3://amzn-s3-dev-source/inbound_source/sales_kor/test_manual/     # check.txt가 보이면 정상
+aws s3 ls s3://amzn-s3-dev-source/sources/sales_kor/test_manual/            # 아무것도 없어야 정상
+# 확인 후 정리
+aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/test_manual/check.txt
+aws s3 rm s3://amzn-s3-dev-source/inbound_source/sales_kor/test_manual/check.txt
+```
+복사되지 않으면 CloudWatch 로그 `/aws/lambda/amzn-s3-prd-to-dev-sync`와 EventBridge 규칙의 모니터링 탭(`TriggeredRules`, `Invocations`)을 확인합니다. 메일은 Lambda 콘솔 → `amzn-s3-prd-to-dev-sync-notify` → 테스트 이벤트 `{"action": "daily_report"}`로 바로 받아 볼 수 있습니다.
+
+### 5. 버킷 정책 적용 (권장)
 ```bash
 ./scripts/apply-bucket-policies.sh       # 정책을 보여 주고 버킷마다 yes 입력
 ```
@@ -106,19 +170,19 @@ SNS 콘솔 → 주제 → `amzn-s3-prd-to-dev-sync-notify` → **구독 생성**
 - 버킷에 기존 정책이 있으면 덮어쓰지 않고 중단합니다. 이때는 S3 콘솔에서 기존 정책에 위 항목을 추가하세요.
 - 운영 버킷의 기존 접근(SFTP 등)을 끊지 않도록 "이 역할 외 전부 거부" 규칙은 넣지 않았습니다.
 
-### 5. 대상 버킷 90일 보관 규칙 적용 (선택)
+### 6. dev 90일 보관 규칙 적용 (선택)
 ```bash
 ./scripts/apply-dev-lifecycle.sh         # 규칙을 보여 주고 yes 입력
 ```
-- 대상 버킷 `inbound_source/` 아래 파일을 **대상에 복사된 날부터 90일** 뒤 영구 삭제합니다. 폴더 이름의 날짜와는 관계없습니다.
+- dev 버킷 `inbound_source/` 아래 파일을 **dev에 복사된 날부터 90일** 뒤 영구 삭제합니다. 폴더 이름의 날짜와는 관계없습니다.
 - 버전 관리가 켜져 있으면 이전 버전은 1일 뒤 삭제하고, 남는 삭제 표식도 정리합니다. 미완료 분할 업로드는 7일 뒤 정리합니다.
 - `inbound_source/` 밖의 데이터(dev의 기존 `sources/` 포함)는 건드리지 않습니다. `PREFIX=sources/` 등으로는 실행되지 않게 막혀 있습니다. `DestRoot`를 바꿨다면 `PREFIX=<DestRoot>`를 앞에 붙여 실행합니다.
 - 기존 수명 주기 규칙이 있으면 덮어쓰지 않고 중단합니다.
 
-### 6. 과거 데이터 일괄 복사
+### 7. 과거 데이터 일괄 복사
 자동 복사는 배포 이후에 생기거나 바뀐 파일만 대상이므로, 그전에 있던 파일은 한 번 복사합니다.
 ```bash
-DRY_RUN=1 ./scripts/backfill.sh          # 먼저 대상만 확인
+DRY_RUN=1 ./scripts/backfill.sh          # 먼저 대상만 확인 (dev 쪽 경로가 inbound_source/ 인지 확인)
 ./scripts/backfill.sh                     # 모든 소스, 20231001 ~ 오늘(KST)
 ./scripts/backfill.sh sales_kor           # 특정 소스만
 START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_hybris
@@ -126,7 +190,24 @@ START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_hybris
 - 폴더 이름이 날짜(`yyyymmdd` 또는 `yymmdd`)면 기간 안의 폴더만, 날짜가 아닌 폴더와 소스 바로 아래 파일은 모두 복사합니다.
 - 이미 같은 파일은 건너뛰므로 중간에 끊겨도 다시 실행하면 됩니다. 폴더 8개씩 병렬로 처리합니다(`PARALLEL`로 조정).
 - dev 쪽 경로는 `inbound_source/{소스}/…`입니다 (`DST_ROOT`로 바꿀 수 있으며 스택의 `DestRoot`와 같아야 함). `DST_ROOT=sources/`는 거부됩니다.
-- backfill 복사는 Lambda를 거치지 않으므로 일일 리포트 건수에 포함되지 않습니다.
+- backfill은 S3끼리 직접 복사하므로 **prd의 기존 Lambda 알림은 실행되지 않습니다**(prd에 쓰지 않음). 일일 리포트 건수에도 포함되지 않습니다.
+- 6단계 보관 규칙을 적용했다면, backfill로 복사한 과거 데이터도 **복사한 날부터 90일** 뒤 삭제됩니다.
+
+### 8. 비용 할당 태그 활성화 (선택)
+Billing 콘솔 → 비용 할당 태그 → `Project`, `Component` 선택 → **활성화** (최대 24시간 뒤부터 집계). 이후 Cost Explorer에서 `Tag: Project = amzn-s3-prd-to-dev-sync`로 봅니다.
+
+### 이전 버전에서 업데이트
+dev의 `sources/`로 복사하던 이전 버전(`DestPrefix` 파라미터가 있던 버전)을 배포해 둔 경우, 아래 순서로 업데이트합니다.
+1. **이전 보관 규칙부터 삭제**: 이전 규칙 `sync-sources-expire-90d`는 dev의 **`sources/`**를 대상으로 해서, dev의 원래 데이터를 지웁니다.
+   ```bash
+   aws s3api get-bucket-lifecycle-configuration --bucket amzn-s3-dev-source --query "Rules[].[ID,Status,Filter.Prefix]" --output table
+   ```
+   `sources/`로 된 `sync-sources-*` 규칙이 보이면 S3 콘솔 → `amzn-s3-dev-source` → 관리 탭에서 삭제합니다. 다른 규칙은 건드리지 마세요.
+2. **스택 업데이트**: 최신 `template.yaml`로 업데이트합니다(2단계). 새 파라미터 `DestRoot`가 `inbound_source/`인지 확인하세요.
+3. **dev 버킷 정책 수정** (5단계를 적용했던 경우): `AllowSyncLambdaWriteSources`의 Resource를 `arn:aws:s3:::amzn-s3-dev-source/inbound_source/*`로 바꿉니다.
+4. **보관 규칙 다시 적용** (원하는 경우): `./scripts/apply-dev-lifecycle.sh` (6단계)
+5. **이미 dev `sources/`에 복사된 파일 확인**: Logs Insights → `/aws/lambda/amzn-s3-prd-to-dev-sync` → `filter status="copied" | fields @timestamp, key | sort @timestamp desc`. 이 경로들이 dev의 원래 파일을 덮어썼을 수 있으니 확인하세요. dev 버킷에 버전 관리가 켜져 있으면 이전 버전을 되살릴 수 있습니다.
+6. 4단계(동작 확인)로 새 경로를 확인합니다.
 
 ## 스택 파라미터
 
@@ -203,6 +284,7 @@ s3://amzn-s3-prd-source/sources/sales_kor/test_<yymmdd>/data/test_<HHMMSS>.csv
 ```
 - **파라미터**: `TestSource`(기본 `sales_kor`), `IntervalMinutes`(기본 15), `FileSizeKB`(기본 10, 10240이면 10MB).
 - **쓰기 범위**: `sources/<TestSource>/test_*`에만 쓸 수 있어 실제 데이터를 덮어쓰지 않습니다. Git sync 배포에는 포함되지 않습니다.
+- **주의**: 이 스택은 prd `sources/<TestSource>/test_*/data/*.csv`를 계속 만들므로, 경로 조건이 맞는 **기존 운영 Lambda 알림도 함께 실행**됩니다. 배포 전에 4단계의 경로 검사로 `sources/sales_kor/test_x/data/test_000000.csv`가 어떤 알림에도 걸리지 않는지 확인하세요. 걸린다면 `TestSource`를 걸리지 않는 소스 이름으로 바꾸세요. 예: `sales_test` (`SourceNames=*`이면 새 소스도 자동으로 복사됩니다).
 - **정리**: 테스트가 끝나면 스택을 삭제하고 `test_` 폴더만 지웁니다. `--dryrun` 결과에 `test_`로 시작하지 않는 경로가 있으면 실행하지 마세요.
   ```bash
   aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "test_*" --dryrun

@@ -17,6 +17,8 @@ params*.json
 *.rendered.json
 *-filled.json
 policies/*.local.json
+# prd bucket notification backup (contains Lambda ARNs / account ID)
+*notification-backup*.json
 
 # --- Build / OS / test artifacts ---
 *.zip
