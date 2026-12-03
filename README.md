@@ -364,7 +364,7 @@ SNS 콘솔 → 주제 `amzn-s3-prd-to-dev-sync-notify` → **구독 생성**(추
   - `amzn-s3-prd-to-dev-sync-FailureDigestRule-…`: 10분 실패 요약
 
 > **규칙이 목록에 안 보일 때**
-> - 규칙 이름 끝(`…`)에는 임의 문자가 붙습니다. EventBridge 규칙 화면의 검색창은 **이름 앞부분으로만** 찾으므로, `DailyReportRule`이 아니라 **`amzn-s3-prd-to-dev-sync`** 로 검색하세요.
+> - 규칙 이름 끝(`…`)에는 임의 문자가 붙습니다. EventBridge 규칙 화면의 검색창은 이름 **앞부분**으로 찾는 경우가 있으니, `DailyReportRule`이 아니라 **`amzn-s3-prd-to-dev-sync`** 로 검색하세요.
 > - 이벤트 버스가 **default**이고, 화면 오른쪽 위 리전이 스택과 같은지 확인하세요.
 > - 왼쪽 메뉴의 **규칙(Rules)** 화면입니다. **일정(Scheduler → Schedules)** 화면에는 나오지 않습니다.
 > - 그래도 없으면 가장 확실한 방법: CloudFormation → 스택 `amzn-s3-prd-to-dev-sync` → **리소스** 탭 → 논리적 ID가 `DailyReportRule`(또는 `FailureDigestRule`, `ObjectCreatedRule`)인 줄의 **물리적 ID** 링크를 누르면 그 규칙 화면이 바로 열립니다.
