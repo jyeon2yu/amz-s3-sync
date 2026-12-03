@@ -17,7 +17,7 @@
       "Effect": "Allow",
       "Principal": { "AWS": "<SYNC_ROLE_ARN>" },
       "Action": [ "s3:PutObject", "s3:AbortMultipartUpload" ],
-      "Resource": "arn:aws:s3:::amzn-s3-dev-source/<DEST_PREFIX>sources/*"
+      "Resource": "arn:aws:s3:::amzn-s3-dev-source/<DEST_ROOT>*"
     }
   ]
 }

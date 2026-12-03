@@ -15,7 +15,7 @@ if [ "$2" = "ls" ]; then
          printf '                           PRE %s/\n' "$d"; done
        printf '2026-12-02 10:00:00        123 report.csv\n';;
   esac
-else echo "SYNC $3 $5 $6" >&2; fi
+else echo "SYNC|$3|$4" >&2; fi
 """
 
 
@@ -37,14 +37,21 @@ def test_backfill_date_range_and_folders(tmp_path):
     env["END_DATE"] = "20261202"
     r = run(["bash", "scripts/backfill.sh"], env)
     assert r.returncode == 0, r.stderr
-    synced = sorted(line.split()[1] for line in r.stderr.splitlines() if line.startswith("SYNC"))
-    base = "s3://amzn-s3-prd-source/sources/sales_kor/"
-    assert synced == sorted([
-        base,  # files directly under the source (with --exclude */*)
-        base + "20231001/", base + "231001/", base + "261201/", base + "batch_01/", base + "x",
-    ]), synced  # "x y" is split by the fake's echo; real aws gets one argument
+    pairs = sorted(tuple(line.split("|")[1:3]) for line in r.stderr.splitlines() if line.startswith("SYNC|"))
+    src, dst = "s3://amzn-s3-prd-source/sources/sales_kor/", "s3://amzn-s3-dev-source/inbound_source/sales_kor/"
+    folders = ["", "20231001/", "231001/", "261201/", "batch_01/", "x y/"]  # "" = files directly under the source
+    assert pairs == sorted((src + f, dst + f) for f in folders), pairs
     for excluded in ("20230930", "230930", "20991231"):
-        assert not any(excluded in s for s in synced)
+        assert not any(excluded in s for p in pairs for s in p)
+    assert not any("amzn-s3-dev-source/sources/" in d for _, d in pairs)  # dev's own sources/ untouched
+
+
+@pytest.mark.parametrize("root", ["sources/", "inbound_source", "/abs/"])
+def test_backfill_refuses_dangerous_dest_root(tmp_path, root):
+    env = fake_aws(tmp_path, FAKE_AWS_BACKFILL)
+    env["DST_ROOT"] = root
+    r = run(["bash", "scripts/backfill.sh"], env)
+    assert r.returncode != 0 and "SYNC|" not in r.stderr
 
 
 FAKE_AWS_LIFECYCLE = r"""#!/bin/sh
@@ -65,12 +72,21 @@ def test_lifecycle_script_safeguards(tmp_path, has_existing, answer, expect_put)
     r = run(["bash", "scripts/apply-dev-lifecycle.sh"], env, stdin=answer + "\n")
     assert ("PUT " in r.stdout) is expect_put
     if expect_put:
-        assert '"Days": 90' in r.stdout and '"Prefix": "sources/"' in r.stdout
+        assert '"Days": 90' in r.stdout and '"Prefix": "inbound_source/"' in r.stdout
+        assert '"Prefix": "sources/"' not in r.stdout
+
+
+@pytest.mark.parametrize("prefix", ["sources/", "sources/sales_kor/", "inbound_source", "/abs/"])
+def test_lifecycle_refuses_dev_sources_prefix(tmp_path, prefix):
+    env = fake_aws(tmp_path, FAKE_AWS_LIFECYCLE)
+    env["PREFIX"] = prefix
+    r = run(["bash", "scripts/apply-dev-lifecycle.sh"], env, stdin="yes\n")
+    assert r.returncode != 0 and "PUT " not in r.stdout
 
 
 FAKE_AWS_POLICY = r"""#!/bin/sh
 case "$*" in
-  *describe-stacks*) case "$*" in *SourceBucket*) echo amzn-s3-prd-source;; *DestBucket*) echo amzn-s3-dev-source;; *DestPrefix*) echo None;; esac;;
+  *describe-stacks*) case "$*" in *SourceBucket*) echo amzn-s3-prd-source;; *DestBucket*) echo amzn-s3-dev-source;; *DestRoot*) echo "${DEST_ROOT_PARAM-inbound_source/}";; esac;;
   *describe-stack-resource*) echo "stack-SyncRole-TEST";;
   *get-role*) echo "arn:aws:iam::000000000000:role/stack-SyncRole-TEST";;
   *get-bucket-policy*) [ -n "$HAS_POLICY" ] && { echo '{}'; exit 0; } || exit 254;;
@@ -86,13 +102,22 @@ def test_policy_script_fills_placeholders_in_memory_only(tmp_path):
     assert r.returncode == 0, r.stderr
     puts = [line for line in r.stdout.splitlines() if line.startswith("PUT ")]
     assert len(puts) == 2
-    assert all("<SYNC_ROLE_ARN>" not in p and "<DEST_PREFIX>" not in p for p in puts)
-    assert "arn:aws:s3:::amzn-s3-dev-source/sources/*" in r.stdout
+    assert all("<SYNC_ROLE_ARN>" not in p and "<DEST_ROOT>" not in p for p in puts)
+    assert "arn:aws:s3:::amzn-s3-dev-source/inbound_source/*" in r.stdout
+    assert "amzn-s3-dev-source/sources/" not in r.stdout
     assert set(p.name for p in (ROOT / "policies").iterdir()) == before  # nothing written to disk
 
 
 def test_policy_script_refuses_to_overwrite(tmp_path):
     env = fake_aws(tmp_path, FAKE_AWS_POLICY)
     env["HAS_POLICY"] = "1"
+    r = run(["bash", "scripts/apply-bucket-policies.sh"], env, stdin="yes\nyes\n")
+    assert r.returncode != 0 and "PUT " not in r.stdout
+
+
+@pytest.mark.parametrize("root", ["sources/", "None", ""])
+def test_policy_script_refuses_bad_dest_root(tmp_path, root):
+    env = fake_aws(tmp_path, FAKE_AWS_POLICY)
+    env["DEST_ROOT_PARAM"] = root
     r = run(["bash", "scripts/apply-bucket-policies.sh"], env, stdin="yes\nyes\n")
     assert r.returncode != 0 and "PUT " not in r.stdout

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 일괄 복사 (최초 적재 / 실패 건 복구용)
-#   sources/{이름}/ 하위의 모든 파일을 복사한다 (깊이 제한 없음).
+#   prd sources/{이름}/ 하위의 모든 파일을 dev {DST_ROOT}{이름}/ 으로 복사한다 (기본 DST_ROOT=inbound_source/).
 #   - 폴더 이름이 날짜면 START_DATE ~ END_DATE 기간 안의 폴더만 복사
 #       yyyymmdd(8자리) 그대로, yymmdd(6자리)는 20yymmdd로 해석
 #   - 날짜가 아닌 이름의 폴더, sources/{이름}/ 바로 아래 파일은 모두 복사
@@ -15,7 +15,11 @@ set -euo pipefail
 
 export SRC="${SRC_BUCKET:-amzn-s3-prd-source}"
 export DST="${DST_BUCKET:-amzn-s3-dev-source}"
-export DST_PREFIX="${DST_PREFIX:-}"
+export DST_ROOT="${DST_ROOT:-inbound_source/}"   # 스택의 DestRoot와 같게
+# dev 버킷의 기존 sources/ 데이터를 덮어쓰지 않도록 막는다
+case "$DST_ROOT" in
+  ""|/*|sources/|*[!/]) echo "DST_ROOT('$DST_ROOT')는 사용할 수 없습니다 (비어 있음, sources/, 또는 /로 끝나지 않음). 중단합니다."; exit 1;;
+esac
 export DRY="${DRY_RUN:+--dryrun}"
 START_DATE="${START_DATE:-20231001}"
 END_DATE="${END_DATE:-$(TZ=Asia/Seoul date +%Y%m%d)}"   # 기본: 오늘(KST)
@@ -47,13 +51,13 @@ for name in "$@"; do
 
   # sources/{이름}/ 바로 아래 파일 (하위 폴더 제외)
   p="sources/$NAME/"
-  aws s3 sync "s3://$SRC/$p" "s3://$DST/$DST_PREFIX$p" --exclude "*/*" --only-show-errors $DRY \
+  aws s3 sync "s3://$SRC/$p" "s3://$DST/$DST_ROOT$NAME/" --exclude "*/*" --only-show-errors $DRY \
     && echo "  ok   $p (files)" || { echo "  FAIL $p (files)" >&2; exit 1; }
   [ "$count" -gt 0 ] || continue
 
   printf '%s\n' "$folders" | tr '\n' '\0' | xargs -0 -P "$PARALLEL" -I{} sh -c '
     p="sources/$NAME/$1/"
-    aws s3 sync "s3://$SRC/$p" "s3://$DST/$DST_PREFIX$p" --only-show-errors $DRY \
+    aws s3 sync "s3://$SRC/$p" "s3://$DST/$DST_ROOT$NAME/$1/" --only-show-errors $DRY \
       && echo "  ok   $p" || { echo "  FAIL $p" >&2; exit 1; }
   ' _ {}
 done

@@ -35,9 +35,16 @@ def test_source_names_validation(template, value, ok):
     assert bool(re.fullmatch(_pattern(template, "SourceNames"), value)) is ok
 
 
-@pytest.mark.parametrize("value, ok", [("", True), ("raw/", True), ("a/b/", True), ("raw", False), ("/raw/", False)])
-def test_dest_prefix_validation(template, value, ok):
-    assert bool(re.fullmatch(_pattern(template, "DestPrefix"), value)) is ok
+@pytest.mark.parametrize("value, ok", [("inbound_source/", True), ("other_root/", True),
+                                       ("", False), ("inbound_source", False), ("/x/", False), ("a/b/", False)])
+def test_dest_root_validation(template, value, ok):
+    assert bool(re.fullmatch(_pattern(template, "DestRoot"), value)) is ok
+
+
+def test_dest_root_default_and_sources_rejected(template):
+    assert template["Parameters"]["DestRoot"]["Default"] == "inbound_source/"
+    assert template["Rules"]["ProtectDevSources"]["Assertions"][0]["Assert"] == {
+        "Fn::Not": [{"Fn::Equals": [{"Fn::Ref": "DestRoot"}, "sources/"]}]}
 
 
 def test_same_bucket_is_rejected(template):
@@ -49,7 +56,7 @@ def test_sync_role_least_privilege(template):
     by_action = {json.dumps(s["Action"]): s["Resource"] for s in stmts}
     assert by_action['"s3:GetObject"'] == {"Fn::Sub": "arn:aws:s3:::${SourceBucket}/sources/*"}
     assert by_action['["s3:PutObject", "s3:AbortMultipartUpload"]'] == {
-        "Fn::Sub": "arn:aws:s3:::${DestBucket}/${DestPrefix}sources/*"}
+        "Fn::Sub": "arn:aws:s3:::${DestBucket}/${DestRoot}*"}
 
 
 def test_sync_concurrency_default_does_not_reserve(template):

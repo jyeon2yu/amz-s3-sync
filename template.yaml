@@ -8,12 +8,12 @@ Parameters:
   DestBucket:
     Type: String
     Default: amzn-s3-dev-source
-  DestPrefix:
+  DestRoot:
     Type: String
-    Default: ""
-    Description: "Prefix added to destination keys (e.g. raw/). Leave empty to keep the source path."
-    AllowedPattern: "^$|^[^/].*/$"
-    ConstraintDescription: "Must be empty, or end with / and not start with / (e.g. raw/)."
+    Default: inbound_source/
+    Description: "Top-level folder in the destination bucket: prd sources/{name}/... is copied to {DestRoot}{name}/... Must NOT be sources/ (the dev bucket already has its own sources/ data)."
+    AllowedPattern: "^[A-Za-z0-9_.-]+/$"
+    ConstraintDescription: "A single folder name ending with / (e.g. inbound_source/)."
   SourceNames:
     Type: String
     Default: "*"
@@ -33,6 +33,11 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref SourceBucket, !Ref DestBucket]]
         AssertDescription: SourceBucket and DestBucket must be different buckets.
+  # The dev bucket has its own data under sources/; never write there
+  ProtectDevSources:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref DestRoot, sources/]]
+        AssertDescription: DestRoot must not be sources/ (existing data in the destination bucket).
 
 Conditions:
   LimitSyncConcurrency: !Not [!Equals [!Ref SyncMaxConcurrency, 0]]
@@ -60,7 +65,7 @@ Resources:
       Environment:
         Variables:
           DEST_BUCKET: !Ref DestBucket
-          DEST_PREFIX: !Ref DestPrefix
+          DEST_ROOT: !Ref DestRoot
           SOURCE_NAMES: !Ref SourceNames
       Code:
         ZipFile: |
@@ -75,7 +80,9 @@ Resources:
           s3 = boto3.client("s3")
 
           DEST = os.environ["DEST_BUCKET"]
-          DEST_PREFIX = os.environ.get("DEST_PREFIX", "")
+          DEST_ROOT = os.environ["DEST_ROOT"]  # sources/{name}/... -> {DEST_ROOT}{name}/...
+          if not DEST_ROOT.endswith("/") or DEST_ROOT == "sources/":
+              raise ValueError("DEST_ROOT must end with / and must not be sources/")
           NAMES = [n.strip().strip("/") for n in os.environ["SOURCE_NAMES"].split(",") if n.strip()]
           # "*" = every source under sources/, otherwise only the listed names
           NAME_RE = "[^/]+" if NAMES == ["*"] else "|".join(map(re.escape, NAMES))
@@ -95,7 +102,7 @@ Resources:
               extra = {"TaggingDirective": "REPLACE"}
               if etag:
                   extra["CopySourceIfMatch"] = '"%s"' % etag.strip('"')
-              s3.copy({"Bucket": bucket, "Key": key}, DEST, DEST_PREFIX + key,
+              s3.copy({"Bucket": bucket, "Key": key}, DEST, DEST_ROOT + key[len("sources/"):],
                       ExtraArgs=extra, Config=CFG)
               # One JSON line per copy; the daily report aggregates these.
               # Files directly under sources/{name}/ are grouped as "(root)" (one report row).
@@ -157,9 +164,9 @@ Resources:
               - Effect: Allow   # lets S3 answer 404 (not 403) for deleted/missing keys -> skipped, no false alarm
                 Action: s3:ListBucket
                 Resource: !Sub arn:aws:s3:::${SourceBucket}
-              - Effect: Allow   # only the synced path, not the whole destination bucket
+              - Effect: Allow   # only {DestRoot}; the destination's own sources/ cannot be written
                 Action: [s3:PutObject, s3:AbortMultipartUpload]
-                Resource: !Sub arn:aws:s3:::${DestBucket}/${DestPrefix}sources/*
+                Resource: !Sub arn:aws:s3:::${DestBucket}/${DestRoot}*
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
                 Resource: !GetAtt SyncLogGroup.Arn

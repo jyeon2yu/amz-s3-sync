@@ -24,8 +24,8 @@ def s3():
 
 @pytest.fixture
 def sync(load_lambda, s3):
-    def _sync(source_names="*", dest_prefix=""):
-        return load_lambda("SyncFunction", DEST_BUCKET=DST, DEST_PREFIX=dest_prefix, SOURCE_NAMES=source_names)
+    def _sync(source_names="*", dest_root="inbound_source/"):
+        return load_lambda("SyncFunction", DEST_BUCKET=DST, DEST_ROOT=dest_root, SOURCE_NAMES=source_names)
     return _sync
 
 
@@ -44,8 +44,17 @@ def run(fn, ev):
     return out.getvalue()
 
 
+def dest(key, root="inbound_source/"):
+    """prd sources/{name}/... -> dev {root}{name}/..."""
+    assert key.startswith("sources/")
+    return root + key[len("sources/"):]
+
+
 def copied(s3, key):
-    return any(o["Key"] == key for o in s3.list_objects_v2(Bucket=DST, Prefix=key).get("Contents", []))
+    if not key.startswith("sources/"):  # nothing may be written for non-target keys
+        return bool(s3.list_objects_v2(Bucket=DST).get("Contents"))
+    d = dest(key)
+    return any(o["Key"] == d for o in s3.list_objects_v2(Bucket=DST, Prefix=d).get("Contents", []))
 
 
 @pytest.mark.parametrize("key, names, expected", [
@@ -95,7 +104,7 @@ def test_plus_key_never_copies_the_space_twin(s3, sync):
     etag = put(s3, plus, b"plus-file")
     fn = sync()
     run(fn, event(plus, etag))
-    assert s3.get_object(Bucket=DST, Key=plus)["Body"].read() == b"plus-file"
+    assert s3.get_object(Bucket=DST, Key=dest(plus))["Body"].read() == b"plus-file"
     assert not copied(s3, space)
 
 
@@ -130,16 +139,32 @@ def test_old_event_does_not_overwrite_newer_version(s3, sync):
     run(fn, event(key, v1))
     v2 = put(s3, key, b"v2")
     run(fn, event(key, v1))  # stale event -> 412 -> skipped
-    assert s3.get_object(Bucket=DST, Key=key)["Body"].read() == b"v1"
+    assert s3.get_object(Bucket=DST, Key=dest(key))["Body"].read() == b"v1"
     run(fn, event(key, v2))
-    assert s3.get_object(Bucket=DST, Key=key)["Body"].read() == b"v2"
+    assert s3.get_object(Bucket=DST, Key=dest(key))["Body"].read() == b"v2"
 
 
-def test_dest_prefix(s3, sync):
+def test_copies_to_inbound_source_and_never_touches_dev_sources(s3, sync):
+    """The dev bucket has its own data under sources/: it must never be written."""
+    key = "sources/sales_kor/261201/data/a.csv"
+    s3.put_object(Bucket=DST, Key=key, Body=b"dev-own-data")
+    fn = sync()
+    run(fn, event(key, put(s3, key, b"from-prd")))
+    assert s3.get_object(Bucket=DST, Key="inbound_source/sales_kor/261201/data/a.csv")["Body"].read() == b"from-prd"
+    assert s3.get_object(Bucket=DST, Key=key)["Body"].read() == b"dev-own-data"
+
+
+def test_custom_dest_root(s3, sync):
     key = "sources/sales_kor/261201/a.csv"
-    fn = sync(dest_prefix="raw/")
+    fn = sync(dest_root="other_root/")
     run(fn, event(key, put(s3, key)))
-    assert s3.get_object(Bucket=DST, Key="raw/" + key)["Body"].read() == b"x"
+    assert s3.get_object(Bucket=DST, Key="other_root/sales_kor/261201/a.csv")["Body"].read() == b"x"
+
+
+@pytest.mark.parametrize("bad_root", ["sources/", "inbound_source"])
+def test_refuses_dest_root_sources_or_without_slash(sync, bad_root):
+    with pytest.raises(ValueError):
+        sync(dest_root=bad_root)
 
 
 def _record_calls(fn):
@@ -155,7 +180,7 @@ def test_small_copy_does_not_read_source_tags(s3, sync):
     run(fn, event(key, put(s3, key, Tagging="team=a")))
     assert copied(s3, key)
     assert not any("Tagging" in c for c in calls)  # no s3:GetObjectTagging needed
-    assert s3.get_object_tagging(Bucket=DST, Key=key)["TagSet"] == []
+    assert s3.get_object_tagging(Bucket=DST, Key=dest(key))["TagSet"] == []
 
 
 def test_multipart_copy_without_reading_tags(s3, sync):
@@ -166,7 +191,7 @@ def test_multipart_copy_without_reading_tags(s3, sync):
     calls = _record_calls(fn)
     run(fn, event(key, put(s3, key, body, Tagging="team=a")))
     assert "UploadPartCopy" in calls and not any("Tagging" in c for c in calls)
-    assert s3.get_object(Bucket=DST, Key=key)["Body"].read() == body
+    assert s3.get_object(Bucket=DST, Key=dest(key))["Body"].read() == body
 
 
 @pytest.mark.parametrize("key, folder", [

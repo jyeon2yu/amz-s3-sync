@@ -1,6 +1,13 @@
 # amz-s3-sync
 
-운영 버킷 `amzn-s3-prd-source`의 `sources/` 아래에 파일이 생기거나 덮어써지면, 개발 버킷 `amzn-s3-dev-source`의 같은 경로로 자동 복사합니다. 복사 결과는 매일 메일로, 실패는 15분 단위 요약 메일로 알립니다.
+운영 버킷 `amzn-s3-prd-source`의 `sources/` 아래에 파일이 생기거나 덮어써지면, 개발 버킷 `amzn-s3-dev-source`의 `inbound_source/` 아래로 자동 복사합니다. 복사 결과는 매일 메일로, 실패는 15분 단위 요약 메일로 알립니다.
+
+```
+prd: sources/sales_kor/261201/data/a.csv
+dev: inbound_source/sales_kor/261201/data/a.csv
+```
+
+**dev 버킷에는 원래부터 있던 `sources/` 폴더가 있습니다.** 이 데이터를 덮어쓰거나 지우지 않도록 복사 Lambda, IAM 권한, 버킷 정책, 수명 주기 규칙, backfill 모두 dev의 `sources/`는 쓰지 못하게 막혀 있습니다.
 
 CloudFormation 템플릿 하나(`template.yaml`)에 Lambda 코드까지 모두 들어 있습니다. 상시 서버나 DB는 없습니다.
 
@@ -17,7 +24,7 @@ amzn-s3-prd-source ──Object Created──▶ EventBridge ──▶ 복사 La
 |---|---|
 | 복사 대상 | `sources/{소스}/` 아래의 모든 파일 (깊이·폴더 이름 제한 없음). 기본은 모든 소스, 새 소스 폴더도 자동 포함 |
 | 복사 시점 | 파일 생성 또는 덮어쓰기 이벤트 직후 (몇 초 이내) |
-| 덮어쓰기 | 대상도 같은 경로로 덮어씀. 이벤트의 ETag가 현재 파일과 같을 때만 복사해, 늦게 도착한 옛 이벤트가 최신 파일을 덮지 않음 |
+| 덮어쓰기 | 대상(`inbound_source/` 아래 같은 경로)도 덮어씀. 이벤트의 ETag가 현재 파일과 같을 때만 복사해, 늦게 도착한 옛 이벤트가 최신 파일을 덮지 않음 |
 | 대용량·다수 파일 | S3 안에서 직접 복사(데이터가 Lambda를 거치지 않음). 1GB 초과는 분할 복사(5GB 초과 지원). 파일마다 Lambda가 병렬 실행 |
 | 실패 처리 | 자동 재시도 2회 → 그래도 실패하면 기록 → 15분마다 요약 메일 |
 | 일일 리포트 | 매일 08:00 KST, 지난 24시간 성공·실패 건수와 에러 유형 |
@@ -92,9 +99,9 @@ SNS 콘솔 → 주제 → `amzn-s3-prd-to-dev-sync-notify` → **구독 생성**
 | | `AllowSyncLambdaReadSources` | 복사 역할에 `sources/*` 읽기 허용 |
 | | `AllowSyncLambdaListBucket` | 복사 역할에 목록 조회 허용 (지워진 파일을 403 대신 404로 판별해 오류 없이 건너뛰기 위함) |
 | dev | `DenyInsecureTransport` | HTTP(비암호화) 접근 차단 |
-| | `AllowSyncLambdaWriteSources` | 복사 역할에 `<DestPrefix>sources/*` 쓰기 허용 |
+| | `AllowSyncLambdaWriteSources` | 복사 역할에 `inbound_source/*`(스택의 `DestRoot`) 쓰기만 허용. dev의 `sources/`에는 쓸 수 없음 |
 
-- 정책 파일에는 ARN·계정 ID 대신 `<SYNC_ROLE_ARN>`, `<DEST_PREFIX>` 자리표시자만 있습니다. 스크립트가 실행할 때 스택에서 값을 읽어 메모리에서만 채우고, 파일로 저장하지 않습니다.
+- 정책 파일에는 ARN·계정 ID 대신 `<SYNC_ROLE_ARN>`, `<DEST_ROOT>` 자리표시자만 있습니다. 스크립트가 실행할 때 스택에서 값을 읽어 메모리에서만 채우고, 파일로 저장하지 않습니다.
 - Principal에는 **IAM 역할 ARN**이 들어갑니다. Lambda 함수 ARN을 넣으면 `Invalid principal in policy` 오류가 납니다.
 - 버킷에 기존 정책이 있으면 덮어쓰지 않고 중단합니다. 이때는 S3 콘솔에서 기존 정책에 위 항목을 추가하세요.
 - 운영 버킷의 기존 접근(SFTP 등)을 끊지 않도록 "이 역할 외 전부 거부" 규칙은 넣지 않았습니다.
@@ -103,9 +110,9 @@ SNS 콘솔 → 주제 → `amzn-s3-prd-to-dev-sync-notify` → **구독 생성**
 ```bash
 ./scripts/apply-dev-lifecycle.sh         # 규칙을 보여 주고 yes 입력
 ```
-- 대상 버킷 `sources/` 아래 파일을 **대상에 복사된 날부터 90일** 뒤 영구 삭제합니다. 폴더 이름의 날짜와는 관계없습니다.
+- 대상 버킷 `inbound_source/` 아래 파일을 **대상에 복사된 날부터 90일** 뒤 영구 삭제합니다. 폴더 이름의 날짜와는 관계없습니다.
 - 버전 관리가 켜져 있으면 이전 버전은 1일 뒤 삭제하고, 남는 삭제 표식도 정리합니다. 미완료 분할 업로드는 7일 뒤 정리합니다.
-- `sources/` 밖의 데이터는 건드리지 않습니다. `DestPrefix`를 쓰면 `PREFIX=<DestPrefix>sources/`를 앞에 붙여 실행합니다.
+- `inbound_source/` 밖의 데이터(dev의 기존 `sources/` 포함)는 건드리지 않습니다. `PREFIX=sources/` 등으로는 실행되지 않게 막혀 있습니다. `DestRoot`를 바꿨다면 `PREFIX=<DestRoot>`를 앞에 붙여 실행합니다.
 - 기존 수명 주기 규칙이 있으면 덮어쓰지 않고 중단합니다.
 
 ### 6. 과거 데이터 일괄 복사
@@ -118,6 +125,7 @@ START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_hybris
 ```
 - 폴더 이름이 날짜(`yyyymmdd` 또는 `yymmdd`)면 기간 안의 폴더만, 날짜가 아닌 폴더와 소스 바로 아래 파일은 모두 복사합니다.
 - 이미 같은 파일은 건너뛰므로 중간에 끊겨도 다시 실행하면 됩니다. 폴더 8개씩 병렬로 처리합니다(`PARALLEL`로 조정).
+- dev 쪽 경로는 `inbound_source/{소스}/…`입니다 (`DST_ROOT`로 바꿀 수 있으며 스택의 `DestRoot`와 같아야 함). `DST_ROOT=sources/`는 거부됩니다.
 - backfill 복사는 Lambda를 거치지 않으므로 일일 리포트 건수에 포함되지 않습니다.
 
 ## 스택 파라미터
@@ -126,7 +134,7 @@ START_DATE=20240101 END_DATE=20240131 ./scripts/backfill.sh sales_hybris
 |---|---|---|
 | `SourceBucket` / `DestBucket` | `amzn-s3-prd-source` / `amzn-s3-dev-source` | 둘이 같으면 무한 복사가 되므로 배포 단계에서 거부 |
 | `SourceNames` | `*` | `*`면 모든 소스. 일부만 복사하려면 이름만 콤마로 구분 (`sales_hybris,sales_kor`). 경로(`sources/...`)나 공백은 거부 |
-| `DestPrefix` | (비어 있음) | 대상 경로 앞에 붙일 접두사. 비우거나 `raw/`처럼 `/`로 끝나야 함 |
+| `DestRoot` | `inbound_source/` | dev 버킷의 최상위 복사 폴더. prd `sources/{소스}/…` → dev `{DestRoot}{소스}/…`. 폴더 이름 하나에 `/`로 끝나야 하고, **`sources/`는 배포 단계에서 거부** |
 | `SyncMaxConcurrency` | `0` | 복사 Lambda 동시 실행 예약 수. `0`은 예약하지 않음 (아래 주의사항 참고) |
 
 ## 메일
@@ -199,13 +207,13 @@ s3://amzn-s3-prd-source/sources/sales_kor/test_<yymmdd>/data/test_<HHMMSS>.csv
   ```bash
   aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "test_*" --dryrun
   aws s3 rm s3://amzn-s3-prd-source/sources/sales_kor/ --recursive --exclude "*" --include "test_*"
-  aws s3 rm s3://amzn-s3-dev-source/sources/sales_kor/ --recursive --exclude "*" --include "test_*"
+  aws s3 rm s3://amzn-s3-dev-source/inbound_source/sales_kor/ --recursive --exclude "*" --include "test_*"
   ```
 
 ## 보안
 - **public 저장소**: 비밀번호, Access Key, 토큰, 실제 이메일, AWS 계정 ID를 커밋하지 마세요. 정책 파일은 자리표시자만 쓰고, 값이 채워진 파일(`*.rendered.json`, `*-filled.json`, `policies/*.local.json`)과 `.env`, 키 파일은 `.gitignore`로 막혀 있습니다.
 - **AWS 인증**: Access Key를 파일에 저장하지 말고 CloudShell이나 IAM Identity Center(SSO) 로그인을 쓰세요.
-- **최소 권한**: 복사 역할은 소스 `sources/*` 읽기와 버킷 목록 조회(404 판별용), 대상 `<DestPrefix>sources/*` 쓰기만 할 수 있습니다. 원본 S3 태그는 읽지 않습니다.
+- **최소 권한**: 복사 역할은 소스 `sources/*` 읽기와 버킷 목록 조회(404 판별용), 대상 `inbound_source/*` 쓰기만 할 수 있습니다(dev의 `sources/`는 쓰기 불가). 원본 S3 태그는 읽지 않습니다.
 - **GitHub 설정**: Settings → Code security에서 **Secret scanning**과 **Push protection**을 켜세요.
 - **`main` 브랜치 보호**: Git sync를 쓰면 `main`에 push하는 것이 곧 운영 계정 배포입니다. Settings → Branches에서 직접 push 금지, PR 필수, `test` 통과 필수로 설정하세요.
 
